@@ -16,6 +16,9 @@
 //! `legacy_snapshot` capability marker so the client falls back to `/attach`
 //! rather than attempting a raw attach.
 
+#[cfg(feature = "harness")]
+pub mod profile;
+
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
