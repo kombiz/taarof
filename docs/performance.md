@@ -54,6 +54,9 @@ performance comparison.
 
 ## Terminal buffering and recovery
 
+The [first release series](performance-baselines/578c780-terminal.md) records
+native throughput, checkpoint cost and observer recovery for the three sizes.
+
 Run `mise run performance:terminal` from a clean Linux checkout with PTYs,
 `/bin/sh`, `stty`, `cat` and the normal build dependencies. Allow 64 PTYs and
 about 200 threads/processes. This opt-in task uses the same release example
