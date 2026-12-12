@@ -418,3 +418,40 @@ mod tests {
         assert_eq!(session_restore.work_units, 648);
     }
 }
+
+#[cfg(test)]
+mod replay_reads {
+    use crate::pty_broker::{
+        replay::DEFAULT_REPLAY_MAX_BYTES, BrokerEpoch, OutputSeq, ReplayWindow, ResumeDecision,
+    };
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    #[test]
+    fn small_reads_retain_the_same_ordered_suffix() {
+        let epoch = BrokerEpoch::from_bytes([1; 16]);
+        let input: Vec<_> = (0..5 * 1024 * 1024usize).map(|i| (i % 251) as u8).collect();
+        let evicted = input.len() - DEFAULT_REPLAY_MAX_BYTES;
+        for size in [64, 1024, 8192] {
+            let mut window = ReplayWindow::new(epoch);
+            let start = Instant::now();
+            for (i, chunk) in input.chunks(size).enumerate() {
+                window
+                    .push(UNIX_EPOCH + Duration::from_micros(i as u64), chunk)
+                    .unwrap();
+            }
+            eprintln!("5 MiB in {size}-byte reads: {:?}", start.elapsed());
+            let ack = (evicted / size) as u64;
+            assert_eq!(window.total_bytes(), DEFAULT_REPLAY_MAX_BYTES);
+            assert_eq!(window.oldest_retained_seq(), Some(OutputSeq::new(ack + 1)));
+            assert!(matches!(
+                window.resume(epoch, OutputSeq::new(ack - 1)),
+                ResumeDecision::ReplayGap { .. }
+            ));
+            let ResumeDecision::Replay { frames, .. } = window.resume(epoch, OutputSeq::new(ack))
+            else {
+                panic!("first retained cursor must replay")
+            };
+            assert!(frames.iter().flat_map(|f| &f.payload).eq(&input[evicted..]));
+        }
+    }
+}
