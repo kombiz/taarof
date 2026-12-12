@@ -38,6 +38,12 @@ struct Cell {
     degraded: bool,
 }
 
+impl Cell {
+    fn needs_paint(&self) -> bool {
+        !self.text.is_empty() && (self.text != " " || self.attrs != CellAttrs::default())
+    }
+}
+
 impl Default for Cell {
     fn default() -> Self {
         Self {
@@ -297,7 +303,7 @@ impl TerminalStateModel {
         for screen in screens {
             for row in screen {
                 for cell in row {
-                    if cell.text != " " && !cell.text.is_empty() {
+                    if cell.needs_paint() {
                         let Some(next) = cell
                             .text
                             .len()
@@ -464,6 +470,11 @@ impl TerminalStateModel {
             }
             '\n' => {
                 self.line_feed();
+                self.join_previous = false;
+            }
+            '\t' => {
+                // HT moves without erasing intervening cells or wrapping.
+                self.cursor.col = ((self.cursor.col / 8 + 1) * 8).min(self.cols.saturating_sub(1));
                 self.join_previous = false;
             }
             '\x08' => {
@@ -752,7 +763,7 @@ fn attributed_cells(screen: &[Vec<Cell>]) -> Vec<AttributedCell> {
     let mut cells = Vec::new();
     for (row_idx, row) in screen.iter().enumerate() {
         for (col, cell) in row.iter().enumerate() {
-            if cell.text != " " && !cell.text.is_empty() && cell.attrs != CellAttrs::default() {
+            if !cell.text.is_empty() && cell.attrs != CellAttrs::default() {
                 cells.push(AttributedCell {
                     row: row_idx,
                     col,
@@ -769,7 +780,7 @@ fn append_screen(ansi: &mut Vec<u8>, rows: &[Vec<Cell>]) {
     let mut current_attrs = CellAttrs::default();
     for (row_idx, row) in rows.iter().enumerate() {
         for (col, cell) in row.iter().enumerate() {
-            if cell.text == " " || cell.text.is_empty() {
+            if !cell.needs_paint() {
                 continue;
             }
             ansi.extend_from_slice(format!("\x1b[{};{}H", row_idx + 1, col + 1).as_bytes());
@@ -974,6 +985,25 @@ mod tests {
     use serde::Deserialize;
     use serde_json::Value;
     use std::{fs, path::PathBuf};
+
+    #[test]
+    fn tabs_move_without_erasing_or_wrapping() {
+        let mut model = TerminalStateModel::new(12, 2);
+        model.feed(b"abcdefghij\rX\tY\tZ");
+        assert_eq!(model.projection().unwrap().visible_text[0], "XbcdefghYj Z");
+    }
+
+    #[test]
+    fn styled_blanks_count_toward_the_checkpoint_budget() {
+        let mut model = TerminalStateModel::new(80, 1);
+        assert!(model.checkpoint_fits(1500));
+        model.feed(b"\x1b[7m");
+        model.feed(&[b' '; 80]);
+        assert!(!model.checkpoint_fits(1500));
+        let mut recovered = TerminalStateModel::new(80, 1);
+        recovered.feed(&model.checkpoint().unwrap().ansi);
+        assert_eq!(recovered.projection().unwrap().attributed_cells.len(), 80);
+    }
 
     #[derive(Debug, Deserialize)]
     struct Checkpoints {

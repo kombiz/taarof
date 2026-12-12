@@ -354,7 +354,32 @@ async fn query_state_projection(
             reply: reply_tx,
         })
         .map_err(bridge_overload_status)?;
-    await_bridge_reply(reply_rx).await
+    let mut data = await_bridge_reply(reply_rx).await?;
+    if pty::check_raw_pty(state).is_err() {
+        restrict_pane_transport(&mut data);
+    }
+    Ok(data)
+}
+
+// State and its three projections start at different levels of this tree.
+// Only rewrite pane capabilities in the HTTP copy, leaving socket state intact.
+fn restrict_pane_transport(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(restrict_pane_transport),
+        Value::Object(fields) => {
+            if let Some(capability) = fields.get_mut("pty_capability") {
+                if capability == "raw_pty" {
+                    *capability = json!("legacy_snapshot");
+                }
+            }
+            for key in ["workspaces", "tabs", "panes"] {
+                if let Some(children) = fields.get_mut(key) {
+                    restrict_pane_transport(children);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 async fn query_health_snapshot(state: &HttpState) -> Result<Value, StatusCode> {
@@ -382,12 +407,10 @@ async fn get_state(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     check_auth(&headers, &state.auth_token)?;
-    let (reply_tx, reply_rx) = oneshot::channel();
-    state
-        .bridge
-        .try_send(HttpBridgeRequest::QueryState { reply: reply_tx })
-        .map_err(bridge_overload_status)?;
-    let data = await_bridge_reply(reply_rx).await?;
+    let mut data = query_state_snapshot(&state).await?;
+    if pty::check_raw_pty(&state).is_err() {
+        restrict_pane_transport(&mut data);
+    }
     Ok(Json(json!({ "ok": true, "data": data })))
 }
 
@@ -3172,6 +3195,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn state_advertises_raw_only_with_loopback_control() {
+        for (control, local, expected) in [
+            (false, true, "legacy_snapshot"),
+            (true, false, "legacy_snapshot"),
+            (true, true, "raw_pty"),
+        ] {
+            let (app, mut rx) = test_router_with_gates(control, local);
+            tokio::spawn(async move {
+                let Some(HttpBridgeRequest::QueryState { reply }) = rx.recv().await else {
+                    panic!("expected state request")
+                };
+                reply
+                    .send(serde_json::json!({"workspaces":[{"tabs":[{"panes":[
+                        {"pty_capability":"raw_pty","attach_supported":true},
+                        {"pty_capability":"legacy_snapshot"}
+                    ]}]}]}))
+                    .unwrap();
+            });
+            let response = app
+                .oneshot(
+                    Request::get("/api/v1/state")
+                        .header("authorization", "Bearer secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let panes = &body["data"]["workspaces"][0]["tabs"][0]["panes"];
+            assert_eq!(panes[0]["pty_capability"], expected);
+            assert_eq!(panes[0]["attach_supported"], true);
+            assert_eq!(panes[1]["pty_capability"], "legacy_snapshot");
+        }
     }
 
     #[tokio::test]

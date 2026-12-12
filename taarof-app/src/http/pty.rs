@@ -348,6 +348,13 @@ pub(super) struct PtyWebSocketQuery {
     pub(super) output_seq: Option<String>,
 }
 
+pub(super) fn check_raw_pty(state: &HttpState) -> Result<(), &'static str> {
+    if !state.bind_is_loopback {
+        return Err("the PTY adapter is only available on a loopback bind");
+    }
+    check_control_enabled(state).map_err(|_| "the PTY adapter requires [http_control].enabled")
+}
+
 pub(super) async fn tab_pane_pty_ws(
     AxumPath((tab_id, pane_id)): AxumPath<(u32, u32)>,
     State(state): State<HttpState>,
@@ -359,26 +366,11 @@ pub(super) async fn tab_pane_pty_ws(
         return status.into_response();
     }
 
-    // Defence in depth: the raw PTY adapter is a write surface and must never be
-    // reachable from a non-loopback bind, even if the read-only API was opted
-    // into non-loopback exposure.
-    if !state.bind_is_loopback {
+    if let Err(error) = check_raw_pty(&state) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
-                "ok": false,
-                "error": "the PTY adapter is only available on a loopback bind",
-            })),
-        )
-            .into_response();
-    }
-
-    if check_control_enabled(&state).is_err() {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "ok": false,
-                "error": "the PTY adapter requires [http_control].enabled",
+                "ok": false, "error": error, "capabilities": ["legacy_snapshot"],
             })),
         )
             .into_response();
@@ -625,6 +617,19 @@ async fn stream_pty_frames(
     }
 }
 
+fn replay_batch(
+    window: &crate::pty_broker::ReplayWindow,
+    epoch: BrokerEpoch,
+    cursor: OutputSeq,
+) -> ResumeDecision {
+    window.resume_limited(
+        epoch,
+        cursor,
+        PTY_REPLAY_BATCH_BYTES,
+        PTY_REPLAY_BATCH_FRAMES,
+    )
+}
+
 async fn send_initial_frames(
     socket: &mut PtySocket,
     pane: &Arc<BrokeredPane>,
@@ -634,14 +639,7 @@ async fn send_initial_frames(
 ) -> Result<(), ()> {
     match requested_cursor {
         Some((epoch, ack_seq)) => {
-            let decision = pane.with_replay(|window| {
-                window.resume_limited(
-                    epoch,
-                    ack_seq,
-                    PTY_REPLAY_BATCH_BYTES,
-                    PTY_REPLAY_BATCH_FRAMES,
-                )
-            });
+            let decision = pane.with_replay(|window| replay_batch(window, epoch, ack_seq));
             match decision {
                 ResumeDecision::Replay { frames, .. } => {
                     // The requested cursor is still covered: resume in place with
@@ -717,14 +715,7 @@ async fn flush_output(
     ctx: &FrameContext,
     cursor: &mut OutputSeq,
 ) -> Result<bool, ()> {
-    let decision = pane.with_replay(|window| {
-        window.resume_limited(
-            current_epoch,
-            *cursor,
-            PTY_REPLAY_BATCH_BYTES,
-            PTY_REPLAY_BATCH_FRAMES,
-        )
-    });
+    let decision = pane.with_replay(|window| replay_batch(window, current_epoch, *cursor));
     match decision {
         ResumeDecision::Replay { frames, .. } => {
             for frame in frames {
@@ -1154,6 +1145,60 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tokio_tungstenite::tungstenite;
+
+    #[test]
+    fn lagging_reader_recovers_tabs_and_reverse_spaces_after_eviction() {
+        use crate::pty_broker::{
+            BrokerEpoch, OutputSeq, ReplayWindow, ResumeDecision, TerminalStateModel,
+        };
+
+        let epoch = BrokerEpoch::from_bytes([1; 16]);
+        let mut window = ReplayWindow::with_limits(epoch, 32, Duration::from_secs(30));
+        let mut model = TerminalStateModel::new(32, 2);
+        let stale = window.push(UNIX_EPOCH, b"old").unwrap();
+        model.feed(b"old");
+        for chunk in [
+            b"discarded output".as_slice(),
+            b"\r\x1b[2KPASS\tjob-42\x1b[7m   \x1b[0m",
+        ] {
+            window.push(UNIX_EPOCH, chunk).unwrap();
+            model.feed(chunk);
+        }
+        assert!(matches!(
+            super::replay_batch(&window, epoch, stale),
+            ResumeDecision::ReplayGap { .. }
+        ));
+        let ctx = super::FrameContext {
+            runtime_id: "fixture".into(),
+            session_name: "fixture".into(),
+            tab_id: "1".into(),
+            pane_id: "2".into(),
+            epoch: epoch.to_string(),
+        };
+        let frame = ctx.checkpoint_frame(window.latest_seq(), &model.checkpoint().unwrap());
+        let cursor = OutputSeq::new(frame["output_seq"].as_str().unwrap().parse().unwrap());
+        let mut recovered = TerminalStateModel::new(32, 2);
+        recovered.feed(
+            &base64::engine::general_purpose::STANDARD
+                .decode(frame["checkpoint"]["ansi_base64"].as_str().unwrap())
+                .unwrap(),
+        );
+        let projection = recovered.projection().unwrap();
+        assert_eq!(projection.visible_text[0], "PASS    job-42");
+        assert_eq!(projection.attributed_cells.len(), 3);
+        assert!(projection
+            .attributed_cells
+            .iter()
+            .all(|cell| cell.text == " " && cell.attrs.reverse));
+        assert_eq!(projection, model.projection().unwrap());
+        window.push(UNIX_EPOCH, b"!").unwrap();
+        let ResumeDecision::Replay { frames, .. } = super::replay_batch(&window, epoch, cursor)
+        else {
+            panic!("checkpoint cursor must resume")
+        };
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, b"!");
+    }
 
     #[tokio::test]
     async fn unserviced_input_admission_expires_and_prevents_delayed_dispatch() {

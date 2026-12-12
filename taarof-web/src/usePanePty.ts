@@ -29,7 +29,7 @@ export interface PanePtyCallbacks {
 }
 
 export interface PanePtyOptions extends PanePtyCallbacks {
-  enabled: boolean;
+  transport: "raw_pty" | "legacy_snapshot" | null;
 }
 
 export interface PanePtyHandle {
@@ -41,7 +41,7 @@ export interface PanePtyHandle {
 /// output, epoch/output_seq resume on reconnect, and bounded exponential backoff.
 /// All pure decisions (frame decode, reducer, backoff, frame builders) live in
 /// `panePtyFrames.ts`. Depends on PRIMITIVES ONLY (tabId, paneId, token,
-/// options.enabled) so the state poll's object-identity churn never retriggers
+/// options.transport) so the state poll's object-identity churn never retriggers
 /// the socket effect.
 export function usePanePty(
   tabId: number | null | undefined,
@@ -70,14 +70,14 @@ export function usePanePty(
   const activeRef = useRef(false);
 
   useEffect(() => {
-    if (!options.enabled || tabId === null || tabId === undefined || paneId === null || paneId === undefined) {
+    if (options.transport !== "raw_pty" || tabId === null || tabId === undefined || paneId === null || paneId === undefined) {
       return;
     }
 
     activeRef.current = true;
     const callbacks = () => callbacksRef.current;
 
-    // Fresh per pane identity (paneId/tabId/token/enable are the effect deps):
+    // Fresh per pane identity (paneId/tabId/token/transport are the effect deps):
     // a new pane must never resume against or inherit the previous pane's epoch,
     // cursor, or checkpoint latch. Dropped-socket reconnects happen WITHIN this
     // effect run (via the close handler), so they still resume — this reset only
@@ -224,7 +224,7 @@ export function usePanePty(
       // not here — an in-flight dropped-socket reconnect must still read them.
     };
     // Primitives only: never key on the pane/tab objects (fresh identity per poll).
-  }, [options.enabled, paneId, tabId, token]);
+  }, [options.transport, paneId, tabId, token]);
 
   const sendInput = useCallback((data: string): boolean => {
     const socket = socketRef.current;
