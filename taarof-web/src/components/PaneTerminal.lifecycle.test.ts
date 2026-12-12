@@ -1,3 +1,4 @@
+import { decidePaneTransport } from "../panePtyFrames.js";
 import {
   PaneTileWork,
   paneTerminalIdentity,
@@ -24,6 +25,13 @@ const legacyTile = {
   isControlUnlocked: false,
   hasControlTarget: true,
 };
+
+test("read-only state opens snapshot observation immediately without raw retries", () => {
+  const transport = decidePaneTransport("legacy_snapshot");
+  const plan = planPaneTerminalTransport({ ...legacyTile, usePtyTransport: transport === "raw_pty" });
+  assertEqual(plan.observeEnabled, true);
+  assertEqual(plan.controlEnabled, false);
+});
 
 test("legacy control adds a selected-only socket without replacing observation", () => {
   const observe = planPaneTerminalTransport(legacyTile);
