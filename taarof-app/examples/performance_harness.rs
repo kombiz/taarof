@@ -1,17 +1,29 @@
 use std::time::Instant;
 
+#[path = "performance_harness/terminal.rs"]
+mod terminal;
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let workload = args.next().unwrap_or_else(|| usage());
-    let iterations = args
+    let amount = args
         .next()
         .unwrap_or_else(|| usage())
         .parse::<usize>()
         .unwrap_or_else(|_| usage());
-    if iterations == 0 || args.next().is_some() {
+    if amount == 0 || args.next().is_some() {
         usage();
     }
 
+    if workload == "terminal-profile" {
+        if !matches!(amount, 8 | 32 | 64) {
+            usage();
+        }
+        println!("{}", terminal::run(amount));
+        return;
+    }
+
+    let iterations = amount;
     let started = Instant::now();
     let result = match workload.as_str() {
         "runtime-probe" => taarof_app::performance::runtime_probe(iterations),
@@ -26,6 +38,6 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: performance_harness <runtime-probe|session-restore> <iterations>");
+    eprintln!("usage: performance_harness <runtime-probe|session-restore> <iterations>\n       performance_harness terminal-profile <8|32|64>");
     std::process::exit(2);
 }

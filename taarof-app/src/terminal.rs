@@ -774,14 +774,10 @@ fn trim_terminal_link_token_punctuation(text: &str) -> &str {
 }
 
 fn valid_domain_label(label: &str) -> bool {
-    if label.is_empty()
-        || label.starts_with('-')
-        || label.ends_with('-')
-        || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
-        return false;
-    }
-    true
+    !label.is_empty()
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 fn valid_domain_host(host: &str) -> bool {

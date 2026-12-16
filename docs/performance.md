@@ -52,6 +52,68 @@ Keep both JSON files and compare every sample and summary; do not compare only
 the fastest run. A source change that alters the fixture is not a before/after
 performance comparison.
 
+## Terminal buffering and recovery
+
+The [first release series](performance-baselines/578c780-terminal.md) records
+native throughput, checkpoint cost and observer recovery for the three sizes.
+
+Run `mise run performance:terminal` from a clean Linux checkout with PTYs,
+`/bin/sh`, `stty`, `cat` and the normal build dependencies. Allow 64 PTYs and
+about 200 threads/processes. This opt-in task uses the same release example
+and provenance recorder as the two CI workloads. It writes
+`taarof-app/target/terminal-profile.json` (override with
+`TERMINAL_PROFILE_OUTPUT`). For a single diagnostic run after building, use
+`taarof-app/target/release/examples/performance_harness terminal-profile 8`.
+
+Each size gets one warmup and five measured processes. The `pty-v1` fixture
+uses one broker reader, one native subscriber and one raw echo child per
+80×24 pane. The first heavy pane has one deliberately stalled WebSocket
+observer. One sibling echoes eight short probes. All other panes sit idle
+after a readiness line.
+
+| Panes | Heavy | Probe | Idle | Checked heavy output |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 1 | 1 | 6 | 5 MiB |
+| 32 | 4 | 1 | 27 | 20 MiB |
+| 64 | 8 | 1 | 55 | 40 MiB |
+
+Each of 640 rounds sends 8 KiB per heavy pane (128 numbered 64-byte lines
+with SGR and CRLF), then drains and compares every native byte. The target
+period is 8 ms, or 1,024,000 B/s per heavy pane for 5.12 s. A late round
+does not skip work. Divide `native_bytes` by the actual `elapsed_ns` in
+seconds for aggregate throughput. The digest covers the checked blocks in
+round then pane order. Setup, the sibling probes and post-gap replay are
+excluded from that byte count.
+
+The observer uses the application's PTY WebSocket route over a private
+4 KiB in-memory duplex stream. No port is opened. After the initial checkpoint
+the client stops reading. The fixture requires continued native delivery,
+observer release while the client remains open, and actual replay eviction.
+It retries with the stale cursor, decodes the new checkpoint and compares
+its screen, attributes, modes, cursor and state hash against the generated
+stream. A second retry requests 73,759 bytes emitted after that checkpoint,
+spanning multiple replay batches. Sequence, length, exact content and final
+projection must match. The recorder pins the fixture, digest and final hash.
+No timing threshold is inferred from these runs.
+
+The paced interval includes input writes, echo, native verification, reference
+model and sleeps. CPU covers the harness process and its threads, excluding
+children. Linux VmRSS is sampled before and after paced output and VmHWM
+after recovery. Queue maxima are samples of the observed pane before native
+drain. Replay payload length, vector capacity and frame storage cover all
+heavy panes just before recovery. Capacity includes live bytes, so do not
+add the two. The standalone bounded checkpoint includes hashing. A **separate**
+hash measures entry wait and work under the quiescent pane lock. Serialization
+covers real frame construction, base64 and JSON with fixed synthetic identity.
+Recovery and replay times include reattachment and client decoding as applicable.
+
+These observations do not measure GTK paint, TCP buffering, browser rendering,
+allocator-wide churn, concurrent checkpoint contention or a full desktop's RSS.
+For the distinct paused-native case run
+`cargo test --locked --manifest-path taarof-app/Cargo.toml --test pty_output_delivery`.
+See [checkpoint scope and renderer checks](terminal-checkpoints.md) for limits
+and differential coverage.
+
 ## Application runtime baseline
 
 The current synthetic harness does not measure input-to-paint latency, GTK
