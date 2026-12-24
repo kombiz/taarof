@@ -29,6 +29,8 @@ export XDG_STATE_HOME="${XDG_STATE_HOME:-/config/.local/state}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-abc}"
 export RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}"
 export CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}"
+# The image has only stable, and this user cannot install the version in rust-toolchain.toml.
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 base_path="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
 export PATH="$prefix/bin:$CARGO_HOME/bin:/lsiopy/bin:/command:$base_path"
 if [[ -n "$session" ]]; then

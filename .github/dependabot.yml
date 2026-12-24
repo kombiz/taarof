@@ -3,9 +3,16 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /.github/actions/install-rust
     schedule:
       interval: monthly
     groups:
       actions:
         patterns: ["*"]
+  # Raises the version in rust-toolchain.toml.
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: monthly
