@@ -46,7 +46,7 @@ jobs:
             tar
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.commit || github.sha }}
 
@@ -70,7 +70,7 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -144,7 +144,7 @@ jobs:
           test -s dist/release/taarof-linux-x86_64.tar.gz.intoto.jsonl
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: taarof-linux-x86_64
           path: |
@@ -155,7 +155,7 @@ jobs:
 
       - name: Retain exact-head launcher receipts
         if: always() && github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: exact-head-launcher-receipts
           path: dist/launcher-receipts/*.json
@@ -177,7 +177,7 @@ jobs:
             || echo "::warning::Could not reclaim workspace ownership; the download may fail on root-owned leftovers (#101)."
 
       - name: Download release artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: taarof-linux-x86_64
           path: dist/release
@@ -196,7 +196,7 @@ jobs:
       # checksum are present; the asset-set check proves provenance is present
       # too. Keep the publisher strict as a second line of defense.
       - name: Publish GitHub Release assets
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: |
             dist/release/taarof-linux-x86_64.tar.gz
