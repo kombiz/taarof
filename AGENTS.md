@@ -7,8 +7,8 @@ This repository is public. Keep private hostnames, people, clients and machine p
 
 ## Gate
 
-- `mise run ci` is the full gate. Clippy treats warnings as errors and follows stable Rust, so a new Rust
-  release can break it without a code change.
+- `mise run ci` is the full gate. Clippy treats warnings as errors. `rust-toolchain.toml` sets the Rust
+  version for CI and rustup. Dependabot raises it monthly; fix new lints in that PR.
 - GitHub CI does not run two suites. Run them yourself when you touch that code:
   - CLI: `python3 taarof-cli/test_taarof_cli.py`
   - remote helper: `cargo test --manifest-path taarof-remote/Cargo.toml`

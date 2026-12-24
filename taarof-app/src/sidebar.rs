@@ -1386,10 +1386,9 @@ fn resolve_work_stream_filter_selection(
     options
         .iter()
         .position(|(_, filter)| filter == current)
-        .map_or_else(
-            || (crate::work_ledger::WorkStreamFilter::All, 0),
-            |selected| (current.clone(), selected),
-        )
+        .map_or((crate::work_ledger::WorkStreamFilter::All, 0), |selected| {
+            (current.clone(), selected)
+        })
 }
 
 fn work_stream_control_key(seq: u64, role: WorkStreamControlRole) -> String {

@@ -1,0 +1,3 @@
+# The one Rust version for CI, releases and rustup users. Dependabot proposes each new release.
+[toolchain]
+channel = "1.101.0"

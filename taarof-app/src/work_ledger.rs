@@ -1040,10 +1040,9 @@ impl PersistenceWorker {
                             if attempted {
                                 last_write_error = result.err().map(|error| error.to_string());
                             }
-                            let acknowledged = last_write_error.as_ref().map_or_else(
-                                || Ok(()),
-                                |error| Err(io::Error::other(error.clone())),
-                            );
+                            let acknowledged = last_write_error
+                                .as_ref()
+                                .map_or(Ok(()), |error| Err(io::Error::other(error.clone())));
                             let _ = done.send(acknowledged);
                         }
                         PersistCommand::Shutdown => {

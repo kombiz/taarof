@@ -896,7 +896,7 @@ impl SessionWriter {
                                     .lock()
                                     .ok()
                                     .and_then(|error| error.clone())
-                                    .map_or_else(|| Ok(()), |error| Err(io::Error::other(error)))
+                                    .map_or(Ok(()), |error| Err(io::Error::other(error)))
                             };
                             let _ = done.send(acknowledgement);
                             if worker.shutting_down.load(Ordering::Acquire) {
