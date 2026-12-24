@@ -1,0 +1,11 @@
+# The third-party actions are pinned to commits, because this public repository runs them on
+# its own machine. One pull request a month keeps the pins current.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

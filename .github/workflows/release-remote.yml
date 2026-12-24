@@ -80,7 +80,7 @@ jobs:
           test "$tag_version" = "$crate_version"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-unknown-linux-musl
 
@@ -157,7 +157,7 @@ jobs:
       # A pre-release that is never "Latest": the desktop app's v* releases
       # keep that slot.
       - name: Publish helper release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: taarof-remote ${{ github.ref_name }}
           prerelease: true
