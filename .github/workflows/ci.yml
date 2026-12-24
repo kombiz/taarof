@@ -30,7 +30,7 @@ jobs:
           sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" \
             || echo "::warning::Could not reclaim workspace ownership; checkout may fail on root-owned leftovers (#101)."
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: ./.github/actions/install-rust
@@ -71,13 +71,13 @@ jobs:
           sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" \
             || echo "::warning::Could not reclaim workspace ownership; checkout may fail on root-owned leftovers (#101)."
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: ./.github/actions/install-rust
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-audit
 
@@ -85,7 +85,7 @@ jobs:
         run: cargo audit
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-deny
 
@@ -93,7 +93,7 @@ jobs:
         run: cargo deny --manifest-path taarof-app/Cargo.toml check
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -114,10 +114,10 @@ jobs:
           sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" \
             || echo "::warning::Could not reclaim workspace ownership; checkout may fail on root-owned leftovers (#101)."
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -168,7 +168,7 @@ jobs:
       # No stored credential: checkout's post step would otherwise rewrite
       # .git/config as root after the ownership hand-back (#101).
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -184,7 +184,7 @@ jobs:
           components: clippy
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -227,7 +227,7 @@ jobs:
             --ci-base-sha "${{ github.event.pull_request.base.sha || '' }}"
 
       - name: Upload performance baseline
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: performance-baseline-${{ github.event.pull_request.head.sha || github.sha }}
           path: taarof-app/target/performance-baseline.json
@@ -357,7 +357,7 @@ jobs:
       # No stored credential: checkout's post step would otherwise rewrite
       # .git/config as root after the ownership hand-back (#101).
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -373,7 +373,7 @@ jobs:
         uses: ./.github/actions/install-rust
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -389,7 +389,7 @@ jobs:
 
       - name: Retain launcher installation receipts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: launcher-receipts
           path: dist/launcher-receipts/*.json
@@ -413,7 +413,7 @@ jobs:
           sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" \
             || echo "::warning::Could not reclaim workspace ownership; checkout may fail on root-owned leftovers (#101)."
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Validate local HTTP contracts
         run: python3 testing/test_http_contract_docs.py -v
       - name: Install shell test dependencies
@@ -434,7 +434,7 @@ jobs:
           sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" \
             || echo "::warning::Could not reclaim workspace ownership; checkout may fail on root-owned leftovers (#101)."
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: ./.github/actions/install-rust
