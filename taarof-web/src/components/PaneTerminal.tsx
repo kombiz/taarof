@@ -417,14 +417,12 @@ export function PaneTerminal({
   const tabId = tab?.tab_id ?? null;
   const attachSupported = activePane?.attach_supported ?? false;
   const hasControlTarget = tabId !== null && paneId !== null && activePane !== null;
-  // Prefer the raw pty/ws transport for broker-owned panes; tmux/legacy/restored
-  // panes (advertised as legacy_snapshot) and the defensive fallback latch keep
-  // the legacy snapshot /attach + /control/ws path.
-  const usePtyTransport =
-    Boolean(activePane) &&
-    attachSupported &&
-    decidePaneTransport(activePane?.pty_capability) === "raw_pty" &&
-    !ptyFallback;
+  // The server advertises what this listener permits. The local input lock
+  // does not determine whether a broker stream is available for observation.
+  const transport = decidePaneTransport(
+    attachSupported && !ptyFallback ? activePane?.pty_capability : undefined,
+  );
+  const usePtyTransport = transport === "raw_pty";
   const ptyLive = ptyStatus === "live";
   const legacyTransport = planPaneTerminalTransport({
     hasTerminalHost: Boolean(terminalHost),
@@ -1338,7 +1336,7 @@ export function PaneTerminal({
   });
 
   const ptyHandle = usePanePty(tabId, paneId, token, {
-    enabled: Boolean(terminalHost) && usePtyTransport && hasControlTarget,
+    transport: terminalHost && hasControlTarget ? transport : null,
     onStatusChange: (status) => {
       setPtyStatus(status);
       setAttachPhase(

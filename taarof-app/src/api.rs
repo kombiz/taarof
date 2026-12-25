@@ -606,9 +606,8 @@ fn pane_payload(tab: &Tab, leaf: &PaneLeaf, ingredients: &StateSnapshotIngredien
         leaf.tmux_backing.is_some(),
         leaf.restore_unavailable_reason.is_some() || exact_tmux_unverified,
     );
-    // Broker-owned panes expose the raw PTY adapter; every other live pane is
-    // represented by the legacy snapshot capability.
-    let pty_capability = if leaf.broker.is_some() {
+    // The HTTP adapter further restricts this capability for its listener.
+    let pty_capability = if attach_supported && leaf.broker.is_some() {
         "raw_pty"
     } else {
         "legacy_snapshot"

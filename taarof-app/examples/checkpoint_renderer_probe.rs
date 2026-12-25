@@ -181,6 +181,8 @@ fn main() {
         return;
     }
     let mut cases: Vec<(String, Vec<u8>)> = vec![
+        ("default_tab".into(), b"PASS\tjob-42".to_vec()),
+        ("reverse_spaces".into(), b"A\x1b[7m   \x1b[0mB".to_vec()),
         (
             "alternate_return_before_combining".into(),
             b"abc\x1b[?1049hALT\x1b[?1049l\xcc\x81!".to_vec(),
