@@ -68,6 +68,8 @@ pub struct ReplayWindow {
     latest_timestamp: Option<SystemTime>,
     total_bytes: usize,
     frames: VecDeque<ReplayFrame>,
+    // Increasing timestamps, indexed by sequence into the contiguous frame suffix.
+    age_candidates: VecDeque<OutputSeq>,
 }
 
 impl ReplayWindow {
@@ -84,6 +86,7 @@ impl ReplayWindow {
             latest_timestamp: None,
             total_bytes: 0,
             frames: VecDeque::new(),
+            age_candidates: VecDeque::new(),
         }
     }
 
@@ -115,6 +118,16 @@ impl ReplayWindow {
         let seq = self.latest_seq.allocate_next()?;
         let payload = payload.into();
         self.total_bytes = self.total_bytes.saturating_add(payload.len());
+        // An older or equal timestamp later in the stream expires at least as
+        // soon and forces eviction through itself, superseding earlier candidates.
+        while self
+            .age_candidates
+            .back()
+            .is_some_and(|&candidate| self.timestamp(candidate) >= timestamp)
+        {
+            self.age_candidates.pop_back();
+        }
+        self.age_candidates.push_back(seq);
         self.frames
             .push_back(ReplayFrame::new(seq, timestamp, payload));
         self.latest_timestamp = Some(match self.latest_timestamp {
@@ -214,6 +227,11 @@ impl ReplayWindow {
         }
     }
 
+    fn timestamp(&self, seq: OutputSeq) -> SystemTime {
+        let index = seq.get() - self.frames[0].seq.get();
+        self.frames[index as usize].timestamp
+    }
+
     fn enforce_limits(&mut self) {
         while self.total_bytes > self.max_bytes {
             self.pop_oldest();
@@ -223,12 +241,14 @@ impl ReplayWindow {
             return;
         };
 
-        while let Some(evict_through_idx) = self.frames.iter().position(|frame| {
-            latest_timestamp
-                .duration_since(frame.timestamp)
+        while let Some(&seq) = self.age_candidates.front() {
+            if !latest_timestamp
+                .duration_since(self.timestamp(seq))
                 .is_ok_and(|age| age > self.max_age)
-        }) {
-            for _ in 0..=evict_through_idx {
+            {
+                break;
+            }
+            while self.age_candidates.front() == Some(&seq) {
                 self.pop_oldest();
             }
         }
@@ -236,6 +256,9 @@ impl ReplayWindow {
 
     fn pop_oldest(&mut self) {
         if let Some(frame) = self.frames.pop_front() {
+            if self.age_candidates.front() == Some(&frame.seq) {
+                self.age_candidates.pop_front();
+            }
             self.total_bytes = self.total_bytes.saturating_sub(frame.len());
         }
     }
@@ -244,6 +267,23 @@ impl ReplayWindow {
 #[cfg(test)]
 mod bounded_batch_tests {
     use super::*;
+    #[test]
+    fn delayed_expiry_after_clock_regression_evicts_through_the_stale_frame() {
+        let epoch = BrokerEpoch::from_bytes([3; 16]);
+        let mut window = ReplayWindow::with_limits(epoch, 4, Duration::from_secs(10));
+        for t in [100, 95, 104, 105] {
+            window
+                .push(SystemTime::UNIX_EPOCH + Duration::from_secs(t), [t as u8])
+                .unwrap();
+        }
+        assert_eq!(window.total_bytes(), 4); // Exactly ten seconds is retained.
+        window
+            .push(SystemTime::UNIX_EPOCH + Duration::from_secs(106), [106])
+            .unwrap();
+        assert_eq!(window.oldest_retained_seq(), Some(OutputSeq::new(3)));
+        assert_eq!(window.total_bytes(), 3);
+    }
+
     #[test]
     fn resume_batches_bound_both_bytes_and_frame_count_without_skipping() {
         let epoch = BrokerEpoch::from_bytes([3; 16]);
