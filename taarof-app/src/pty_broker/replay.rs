@@ -270,7 +270,7 @@ mod bounded_batch_tests {
     #[test]
     fn delayed_expiry_after_clock_regression_evicts_through_the_stale_frame() {
         let epoch = BrokerEpoch::from_bytes([3; 16]);
-        let mut window = ReplayWindow::with_limits(epoch, 4, Duration::from_secs(10));
+        let mut window = ReplayWindow::with_limits(epoch, 1024, Duration::from_secs(10));
         for t in [100, 95, 104, 105] {
             window
                 .push(SystemTime::UNIX_EPOCH + Duration::from_secs(t), [t as u8])
