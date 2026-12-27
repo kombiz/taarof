@@ -632,6 +632,10 @@ fn local_home() -> String {
     std::env::var("HOME").unwrap_or_default()
 }
 
+pub(crate) fn expand_local_path(path: &str) -> String {
+    expand_leading_tilde(path, &local_home())
+}
+
 pub(crate) fn resolve_file_path(
     m: &FileMatch,
     cwd: Option<&str>,

@@ -400,6 +400,38 @@ pub(crate) fn apply_git_info_to_workspace(workspace: &mut Workspace, git_info: &
     workspace.branch_name = git_info.branch.clone();
     workspace.is_worktree = git_info.is_linked_worktree();
     workspace.working_tree_path = git_info.working_tree_path().map(str::to_string);
+    workspace.missing_repo_path = None;
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum RestoredWorkspaceGitState {
+    Found(git::GitInfo),
+    MissingDirectory(String),
+}
+
+pub(crate) fn probe_restored_workspace_git(discovery_path: &str) -> RestoredWorkspaceGitState {
+    if matches!(
+        std::fs::metadata(discovery_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return RestoredWorkspaceGitState::MissingDirectory(discovery_path.to_string());
+    }
+    RestoredWorkspaceGitState::Found(git::discover(discovery_path))
+}
+
+pub(crate) fn apply_restored_git_state_to_workspace(
+    workspace: &mut Workspace,
+    state: &RestoredWorkspaceGitState,
+) {
+    match state {
+        RestoredWorkspaceGitState::Found(git_info) => {
+            apply_git_info_to_workspace(workspace, git_info);
+        }
+        RestoredWorkspaceGitState::MissingDirectory(path) => {
+            apply_git_info_to_workspace(workspace, &git::GitInfo::default());
+            workspace.missing_repo_path = Some(path.clone());
+        }
+    }
 }
 
 pub(crate) fn workspace_name_from_git_info(git_info: &git::GitInfo) -> Option<String> {
@@ -3220,6 +3252,7 @@ fn build_ui(app: &adw::Application, resume_agents_after_reload: bool) {
                         ws.repo_root = saved_ws.repo_root.clone();
                         ws.is_worktree = saved_ws.is_worktree;
                         ws.working_tree_path = saved_ws.working_tree_path.clone();
+                        ws.missing_repo_path = saved_ws.missing_repo_path.clone();
                         ws.linked_issue = saved_ws.linked_issue.clone();
                         ws.tmux_backed = saved_ws.tmux_backed;
                         ws.host_config_name = saved_ws.host_config_name.clone();
@@ -3377,8 +3410,8 @@ fn build_ui(app: &adw::Application, resume_agents_after_reload: bool) {
         let request_key = format!("discover:restore-workspace:{workspace_id}");
         let submission = git::spawn_async(
             request_key,
-            move || git::discover(&discovery_path),
-            move |git_info| {
+            move || probe_restored_workspace_git(&discovery_path),
+            move |git_state| {
                 let mut st = state_for_apply.borrow_mut();
                 let Some(workspace) = st.workspaces.iter_mut().find(|workspace| {
                     workspace.id == workspace_id
@@ -3386,16 +3419,22 @@ fn build_ui(app: &adw::Application, resume_agents_after_reload: bool) {
                 }) else {
                     return;
                 };
-                apply_git_info_to_workspace(workspace, &git_info);
+                apply_restored_git_state_to_workspace(workspace, &git_state);
                 let workspace_name = workspace.name.clone();
                 drop(st);
+                let header = match &git_state {
+                    RestoredWorkspaceGitState::Found(git_info) => {
+                        workspace_header_label(&workspace_name, git_info)
+                    }
+                    RestoredWorkspaceGitState::MissingDirectory(_) => workspace_name,
+                };
                 // Repaint only after the identity check above; a removed/reused
                 // workspace can never receive a late worker result.
                 sidebar::set_workspace_header_label(
                     &tab_list_for_apply,
                     &state_for_apply,
                     workspace_id,
-                    &workspace_header_label(&workspace_name, &git_info),
+                    &header,
                 );
             },
         );
@@ -5271,6 +5310,7 @@ mod tests {
             repo_root: Some("/repo/main".into()),
             is_worktree: true,
             working_tree_path: Some("/repo-feature".into()),
+            missing_repo_path: None,
             branch_name: Some("main".into()),
             linked_issue: None,
             tabs: Vec::new(),
@@ -5292,6 +5332,7 @@ mod tests {
             repo_root: Some("/repo/main".into()),
             is_worktree: false,
             working_tree_path: Some("/repo-feature".into()),
+            missing_repo_path: None,
             branch_name: Some("main".into()),
             linked_issue: None,
             tabs: Vec::new(),
@@ -5320,6 +5361,7 @@ mod tests {
             repo_root: None,
             is_worktree: false,
             working_tree_path: None,
+            missing_repo_path: None,
             branch_name: None,
             linked_issue: None,
             env_vars: HashMap::new(),
@@ -5377,6 +5419,62 @@ mod tests {
             workspace_header_label("Workspace", &git::GitInfo::default()),
             "Workspace"
         );
+    }
+
+    #[test]
+    fn restored_workspace_missing_directory_preserves_missing_path_and_clears_binding() {
+        let missing =
+            std::env::temp_dir().join(format!("taarof-missing-restored-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let missing_str = missing.to_string_lossy().into_owned();
+
+        let state = probe_restored_workspace_git(&missing_str);
+        assert!(matches!(
+            state,
+            RestoredWorkspaceGitState::MissingDirectory(ref path) if path == &missing_str
+        ));
+
+        let mut workspace = Workspace {
+            id: 1,
+            work_origin: crate::workspace::new_workspace_work_origin(),
+            name: "old-worktree".into(),
+            collapsed: false,
+            repo_root: Some("/repo/main".into()),
+            is_worktree: true,
+            working_tree_path: Some(missing_str.clone()),
+            missing_repo_path: None,
+            branch_name: Some("feature/old".into()),
+            linked_issue: None,
+            env_vars: HashMap::new(),
+            run_status: WorkspaceStatus::default(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            last_active_tab: None,
+            tmux_backed: false,
+            host_config_name: None,
+            host_status: crate::probe::ProbeSnapshot::default(),
+        };
+
+        apply_restored_git_state_to_workspace(&mut workspace, &state);
+        assert_eq!(workspace.repo_root, None);
+        assert_eq!(workspace.working_tree_path, None);
+        assert_eq!(workspace.branch_name, None);
+        assert!(!workspace.is_worktree);
+        assert_eq!(
+            workspace.missing_repo_path.as_deref(),
+            Some(missing_str.as_str())
+        );
+
+        let found = RestoredWorkspaceGitState::Found(git::GitInfo {
+            repo_root: Some("/repo/main".into()),
+            checkout_root: Some("/repo/main".into()),
+            branch: Some("main".into()),
+            is_dirty: false,
+            upstream: None,
+        });
+        apply_restored_git_state_to_workspace(&mut workspace, &found);
+        assert_eq!(workspace.repo_root.as_deref(), Some("/repo/main"));
+        assert_eq!(workspace.missing_repo_path, None);
     }
 
     #[test]

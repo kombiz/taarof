@@ -386,6 +386,7 @@ fn session_restore_roundtrips_through_disk_state() {
             repo_root: Some("/tmp/taarof".to_string()),
             is_worktree: true,
             working_tree_path: Some("/tmp/taarof-feature".to_string()),
+            missing_repo_path: None,
             branch_name: Some("feature/a010".to_string()),
             linked_issue: Some("A010".to_string()),
             tabs: vec![SavedTab {
@@ -2710,6 +2711,7 @@ fn move_tab_workspace_state_survives_session_restore() {
                 repo_root: None,
                 is_worktree: false,
                 working_tree_path: None,
+                missing_repo_path: None,
                 branch_name: None,
                 linked_issue: None,
                 tabs: vec![SavedTab {
@@ -2740,6 +2742,7 @@ fn move_tab_workspace_state_survives_session_restore() {
                 repo_root: None,
                 is_worktree: false,
                 working_tree_path: None,
+                missing_repo_path: None,
                 branch_name: None,
                 linked_issue: None,
                 tabs: vec![

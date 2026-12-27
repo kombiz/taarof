@@ -34,6 +34,8 @@ pub(crate) struct ReviewSelection {
     workspace_origin: String,
     repository_hint: Option<PathBuf>,
     worktree_hint: Option<PathBuf>,
+    missing_bound_path: Option<PathBuf>,
+    focused_tab_cwd: Option<PathBuf>,
     linked_task: Option<String>,
 }
 
@@ -43,6 +45,30 @@ impl ReviewSelection {
             .as_deref()
             .or(self.repository_hint.as_deref())
     }
+
+    fn same_workspace_binding(&self, other: &Self) -> bool {
+        self.machine == other.machine
+            && self.workspace_origin == other.workspace_origin
+            && self.repository_hint == other.repository_hint
+            && self.worktree_hint == other.worktree_hint
+            && self.missing_bound_path == other.missing_bound_path
+            && self.linked_task == other.linked_task
+    }
+}
+
+fn focused_tab_local_cwd(state: &AppState) -> Option<PathBuf> {
+    let tab = state.active_tab()?;
+    let pane_id = tab.focused_pane_id;
+    state
+        .pane_local_cwd(tab.id, pane_id)
+        .ok()
+        .or_else(|| {
+            state
+                .pending_tab_restores
+                .get(&tab.id)
+                .and_then(|pending| pending.saved.local_cwd_for_pane(pane_id))
+        })
+        .map(|cwd| PathBuf::from(crate::terminal::expand_local_path(&cwd)))
 }
 
 pub(crate) fn selection_from_state(state: &AppState) -> Option<ReviewSelection> {
@@ -52,6 +78,8 @@ pub(crate) fn selection_from_state(state: &AppState) -> Option<ReviewSelection> 
         workspace_origin: workspace.work_origin.clone(),
         repository_hint: workspace.repo_root.as_deref().map(PathBuf::from),
         worktree_hint: workspace.working_tree_path.as_deref().map(PathBuf::from),
+        missing_bound_path: workspace.missing_repo_path.as_deref().map(PathBuf::from),
+        focused_tab_cwd: focused_tab_local_cwd(state),
         linked_task: workspace.linked_issue.clone(),
     })
 }
@@ -137,13 +165,92 @@ impl ReviewFile {
         )
     }
 
-    fn layer_label(&self) -> String {
-        self.layers
-            .iter()
-            .map(|layer| layer.label())
-            .collect::<Vec<_>>()
-            .join(" · ")
+    fn detail_label(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.status.is_empty() {
+            parts.push(self.status.as_str());
+        }
+        for layer in &self.layers {
+            parts.push(layer.label());
+        }
+        match self.kind {
+            FileKind::Text => {}
+            FileKind::Binary => parts.push("binary"),
+            FileKind::Oversized => parts.push("oversized"),
+            FileKind::Symlink => parts.push("symlink"),
+            FileKind::Deleted => parts.push("deleted"),
+        }
+        parts.join(" · ")
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FocusedCheckout {
+    worktree: PathBuf,
+    branch: Option<String>,
+}
+
+impl FocusedCheckout {
+    fn location_sentence(&self) -> String {
+        match self.branch.as_deref() {
+            Some(branch) => format!(
+                "The focused tab is in {} on {branch}.",
+                self.worktree.display()
+            ),
+            None => format!(
+                "The focused tab is in {} (detached HEAD).",
+                self.worktree.display()
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReviewUnavailableReason {
+    NoWorkspace,
+    UnboundWorkspace,
+    MissingBoundFolder {
+        path: PathBuf,
+        focused_checkout: Option<FocusedCheckout>,
+    },
+    FocusedTabCheckout(FocusedCheckout),
+}
+
+impl ReviewUnavailableReason {
+    fn message(&self) -> String {
+        match self {
+            Self::NoWorkspace => "No selected workspace".to_string(),
+            Self::UnboundWorkspace => {
+                "This workspace is not bound to a repository. Open a Git folder in a new workspace to review changes."
+                    .to_string()
+            }
+            Self::MissingBoundFolder {
+                path,
+                focused_checkout,
+            } => match focused_checkout {
+                Some(focused) => format!(
+                    "This workspace's bound folder no longer exists ({}). {} Create a workspace from it to review.",
+                    path.display(),
+                    focused.location_sentence()
+                ),
+                None => format!(
+                    "This workspace's bound folder no longer exists ({}). Create a workspace from an existing checkout to review.",
+                    path.display()
+                ),
+            },
+            Self::FocusedTabCheckout(focused) => format!(
+                "This workspace is not bound to a repository. {} Create a workspace from it to review.",
+                focused.location_sentence()
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForgeRepositoryState<'a> {
+    Loading,
+    Unavailable,
+    Verified(&'a RepositoryIdentity),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -157,6 +264,7 @@ struct ViewedFileKey {
 struct ReviewSnapshot {
     selection: ReviewSelection,
     repository: Option<RepositoryIdentity>,
+    unavailable_reason: Option<ReviewUnavailableReason>,
     files: Vec<ReviewFile>,
     captured_at_ms: u64,
     message: Option<String>,
@@ -164,10 +272,24 @@ struct ReviewSnapshot {
 }
 
 impl ReviewSnapshot {
+    fn unavailable_reason(selection: ReviewSelection, reason: ReviewUnavailableReason) -> Self {
+        let message = reason.message();
+        Self {
+            selection,
+            repository: None,
+            unavailable_reason: Some(reason),
+            files: Vec::new(),
+            captured_at_ms: now_ms(),
+            message: Some(message),
+            truncated_files: 0,
+        }
+    }
+
     fn unavailable(selection: ReviewSelection, message: impl Into<String>) -> Self {
         Self {
             selection,
             repository: None,
+            unavailable_reason: None,
             files: Vec::new(),
             captured_at_ms: now_ms(),
             message: Some(message.into()),
@@ -179,6 +301,7 @@ impl ReviewSnapshot {
         Self {
             selection,
             repository: None,
+            unavailable_reason: None,
             files: Vec::new(),
             captured_at_ms: 0,
             message: Some("Loading the selected worktree review…".to_string()),
@@ -187,11 +310,84 @@ impl ReviewSnapshot {
     }
 
     fn renders_same_as(&self, other: &Self) -> bool {
-        self.selection == other.selection
+        self.selection.same_workspace_binding(&other.selection)
             && self.repository == other.repository
+            && self.unavailable_reason == other.unavailable_reason
             && self.files == other.files
             && self.message == other.message
             && self.truncated_files == other.truncated_files
+    }
+
+    fn identity_label(&self) -> String {
+        if let Some(repo) = self.repository.as_ref() {
+            return format!(
+                "{} · {} · {}",
+                repo.machine,
+                repo.common_dir.display(),
+                repo.worktree.display()
+            );
+        }
+        match self.unavailable_reason.as_ref() {
+            Some(ReviewUnavailableReason::NoWorkspace) => {
+                format!("{} · no workspace", self.selection.machine)
+            }
+            Some(ReviewUnavailableReason::MissingBoundFolder { path, .. }) => {
+                format!(
+                    "{} · missing folder · {}",
+                    self.selection.machine,
+                    path.display()
+                )
+            }
+            Some(
+                ReviewUnavailableReason::UnboundWorkspace
+                | ReviewUnavailableReason::FocusedTabCheckout(_),
+            ) => format!("{} · unbound workspace", self.selection.machine),
+            None => {
+                if let Some(path) = self.selection.checkout_hint() {
+                    format!("{} · {}", self.selection.machine, path.display())
+                } else if let Some(path) = self.selection.missing_bound_path.as_deref() {
+                    format!(
+                        "{} · missing folder · {}",
+                        self.selection.machine,
+                        path.display()
+                    )
+                } else {
+                    format!("{} · unbound workspace", self.selection.machine)
+                }
+            }
+        }
+    }
+
+    fn revisions_label(&self) -> String {
+        if let Some(repo) = self.repository.as_ref() {
+            let base = repo.base_revision.as_deref().map_or_else(
+                || "base unavailable".to_string(),
+                |revision| {
+                    format!(
+                        "{} @ {}",
+                        repo.base_ref.as_deref().unwrap_or("base"),
+                        short_revision(revision)
+                    )
+                },
+            );
+            return format!(
+                "{} · {base} → HEAD @ {}",
+                repo.branch,
+                short_revision(&repo.head_revision)
+            );
+        }
+        match self.unavailable_reason.as_ref() {
+            Some(
+                ReviewUnavailableReason::UnboundWorkspace
+                | ReviewUnavailableReason::FocusedTabCheckout(_),
+            ) => "Workspace not bound to a repository".to_string(),
+            Some(ReviewUnavailableReason::MissingBoundFolder { .. }) => {
+                "Bound folder missing".to_string()
+            }
+            Some(ReviewUnavailableReason::NoWorkspace) | None => {
+                "Base/current revision unavailable".to_string()
+            }
+        }
     }
 }
 
@@ -363,45 +559,77 @@ impl ReviewPanel {
             }
             self.generation.set(self.generation.get().wrapping_add(1));
             self.in_flight.set(false);
-            self.render_forge(validated_forge_projection(&forge, None));
-            self.render(ReviewSnapshot::unavailable(
+            self.render_forge(validated_forge_projection(
+                &forge,
+                ForgeRepositoryState::Unavailable,
+            ));
+            self.render(ReviewSnapshot::unavailable_reason(
                 ReviewSelection {
                     machine: local_machine_identity(),
                     workspace_origin: "none".to_string(),
                     repository_hint: None,
                     worktree_hint: None,
+                    missing_bound_path: None,
+                    focused_tab_cwd: None,
                     linked_task: None,
                 },
-                "No selected workspace",
+                ReviewUnavailableReason::NoWorkspace,
             ));
             return;
         };
-        let selection_changed = self
+        let binding_changed = self
             .snapshot
             .borrow()
             .as_ref()
-            .is_none_or(|snapshot| snapshot.selection != selection);
+            .is_none_or(|snapshot| !snapshot.selection.same_workspace_binding(&selection));
+        let focused_cwd_changed_while_unbound =
+            self.snapshot.borrow().as_ref().is_some_and(|snapshot| {
+                snapshot.repository.is_none()
+                    && matches!(
+                        snapshot.unavailable_reason,
+                        Some(
+                            ReviewUnavailableReason::UnboundWorkspace
+                                | ReviewUnavailableReason::MissingBoundFolder { .. }
+                                | ReviewUnavailableReason::FocusedTabCheckout(_)
+                        )
+                    )
+                    && snapshot.selection.same_workspace_binding(&selection)
+                    && snapshot.selection.focused_tab_cwd != selection.focused_tab_cwd
+            });
+        let selection_changed = binding_changed || focused_cwd_changed_while_unbound;
         let current_snapshot = self.snapshot.borrow();
-        let verified_repository = current_snapshot.as_ref().and_then(|snapshot| {
-            (snapshot.selection == selection)
-                .then_some(snapshot.repository.as_ref())
-                .flatten()
-        });
-        self.render_forge(validated_forge_projection(&forge, verified_repository));
+        let forge_repo_state = match current_snapshot.as_ref() {
+            Some(snapshot) if snapshot.selection.same_workspace_binding(&selection) => {
+                if let Some(repository) = snapshot.repository.as_ref() {
+                    ForgeRepositoryState::Verified(repository)
+                } else if self.in_flight.get() || snapshot.captured_at_ms == 0 {
+                    ForgeRepositoryState::Loading
+                } else {
+                    ForgeRepositoryState::Unavailable
+                }
+            }
+            _ => ForgeRepositoryState::Loading,
+        };
+        self.render_forge(validated_forge_projection(&forge, forge_repo_state));
         drop(current_snapshot);
         if self.in_flight.get() && !selection_changed {
             return;
         }
-        if self.snapshot.borrow().as_ref().is_some_and(|snapshot| {
-            snapshot.selection == selection
-                && now_ms().saturating_sub(snapshot.captured_at_ms) < REFRESH_TTL_MS
-        }) {
+        if !selection_changed
+            && self.snapshot.borrow().as_ref().is_some_and(|snapshot| {
+                snapshot.selection.same_workspace_binding(&selection)
+                    && now_ms().saturating_sub(snapshot.captured_at_ms) < REFRESH_TTL_MS
+            })
+        {
             return;
         }
 
-        if selection_changed {
+        if binding_changed {
             self.render(ReviewSnapshot::loading(selection.clone()));
-            self.render_forge(validated_forge_projection(&forge, None));
+            self.render_forge(validated_forge_projection(
+                &forge,
+                ForgeRepositoryState::Loading,
+            ));
         }
 
         if let Some(cancelled) = self.cancellation.borrow_mut().take() {
@@ -433,16 +661,23 @@ impl ReviewPanel {
                     .try_borrow()
                     .ok()
                     .and_then(|state| selection_from_state(&state));
-                if current.as_ref() != Some(&selection) {
+                let matches_current = current.as_ref().is_some_and(|current| match &result {
+                    Ok(snapshot) if snapshot.repository.is_some() => {
+                        current.same_workspace_binding(&selection)
+                    }
+                    _ => current == &selection,
+                });
+                if !matches_current {
                     return;
                 }
                 match result {
                     Ok(snapshot) => {
                         let current_forge = panel.forge_projection.borrow().clone();
-                        panel.render_forge(validated_forge_projection(
-                            &current_forge,
-                            snapshot.repository.as_ref(),
-                        ));
+                        let repo_state = snapshot.repository.as_ref().map_or(
+                            ForgeRepositoryState::Unavailable,
+                            ForgeRepositoryState::Verified,
+                        );
+                        panel.render_forge(validated_forge_projection(&current_forge, repo_state));
                         panel.render(snapshot);
                     }
                     Err(error)
@@ -456,7 +691,10 @@ impl ReviewPanel {
                     }
                     Err(error) => {
                         let current_forge = panel.forge_projection.borrow().clone();
-                        panel.render_forge(validated_forge_projection(&current_forge, None));
+                        panel.render_forge(validated_forge_projection(
+                            &current_forge,
+                            ForgeRepositoryState::Unavailable,
+                        ));
                         panel.render(ReviewSnapshot::unavailable(selection, error));
                     }
                 }
@@ -514,47 +752,14 @@ impl ReviewPanel {
             *self.snapshot.borrow_mut() = Some(snapshot);
             return;
         }
-        let identity = snapshot.repository.as_ref().map_or_else(
-            || {
-                snapshot.selection.checkout_hint().map_or_else(
-                    || format!("{} · no repository", snapshot.selection.machine),
-                    |path| format!("{} · {}", snapshot.selection.machine, path.display()),
-                )
-            },
-            |repo| {
-                format!(
-                    "{} · {} · {}",
-                    repo.machine,
-                    repo.common_dir.display(),
-                    repo.worktree.display()
-                )
-            },
-        );
-        self.identity.set_text(&identity);
-        if let Some(repo) = snapshot.repository.as_ref() {
-            let base = repo.base_revision.as_deref().map_or_else(
-                || "base unavailable".to_string(),
-                |revision| {
-                    format!(
-                        "{} @ {}",
-                        repo.base_ref.as_deref().unwrap_or("base"),
-                        short_revision(revision)
-                    )
-                },
-            );
-            self.revisions.set_text(&format!(
-                "{} · {base} → HEAD @ {}",
-                repo.branch,
-                short_revision(&repo.head_revision)
-            ));
-        } else {
-            self.revisions.set_text("Base/current revision unavailable");
-        }
+        self.identity.set_text(&snapshot.identity_label());
+        self.revisions.set_text(&snapshot.revisions_label());
         crate::gtk_util::remove_all_children(&self.list);
         for file in &snapshot.files {
             self.list.append(&self.build_file_row(&snapshot, file));
         }
-        self.empty.set_visible(snapshot.files.is_empty());
+        self.empty
+            .set_visible(snapshot.repository.is_some() && snapshot.files.is_empty());
         *self.snapshot.borrow_mut() = Some(snapshot);
     }
 
@@ -568,18 +773,7 @@ impl ReviewPanel {
         heading.add_css_class("task-panel-task-title");
         heading.set_halign(gtk::Align::Start);
         heading.set_wrap(true);
-        let detail = gtk::Label::new(Some(&format!(
-            "{} · {}{}",
-            file.status,
-            file.layer_label(),
-            match file.kind {
-                FileKind::Text => "",
-                FileKind::Binary => " · binary",
-                FileKind::Oversized => " · oversized",
-                FileKind::Symlink => " · symlink",
-                FileKind::Deleted => " · deleted",
-            }
-        )));
+        let detail = gtk::Label::new(Some(&file.detail_label()));
         detail.add_css_class("task-panel-note");
         detail.set_halign(gtk::Align::Start);
         detail.set_wrap(true);
@@ -637,7 +831,7 @@ fn should_preserve_rows_for_error(
 ) -> bool {
     error == SNAPSHOT_CHANGED_MESSAGE
         && previous.is_some_and(|snapshot| {
-            snapshot.selection == *selection && snapshot.repository.is_some()
+            snapshot.selection.same_workspace_binding(selection) && snapshot.repository.is_some()
         })
 }
 
@@ -655,7 +849,7 @@ fn set_link_button(
 
 fn validated_forge_projection(
     forge: &ReviewForgeProjection,
-    repository: Option<&RepositoryIdentity>,
+    repository: ForgeRepositoryState<'_>,
 ) -> ReviewForgeProjection {
     let Some(identity) = forge.identity.as_ref() else {
         return forge.clone();
@@ -669,14 +863,26 @@ fn validated_forge_projection(
             identity: forge.identity.clone(),
         };
     }
-    let Some(repository) = repository else {
-        return ReviewForgeProjection {
-            summary: "Checking Review and PR checkout agreement…".to_string(),
-            detail: "Waiting for the selected workspace's worktree, branch, and HEAD before showing PR/check state."
-                .to_string(),
-            url: None,
-            identity: forge.identity.clone(),
-        };
+    let repository = match repository {
+        ForgeRepositoryState::Loading => {
+            return ReviewForgeProjection {
+                summary: "Checking Review and PR checkout agreement…".to_string(),
+                detail: "Waiting for the selected workspace's worktree, branch, and HEAD before showing PR/check state."
+                    .to_string(),
+                url: None,
+                identity: forge.identity.clone(),
+            };
+        }
+        ForgeRepositoryState::Unavailable => {
+            return ReviewForgeProjection {
+                summary: "PR association unavailable for this workspace".to_string(),
+                detail: "Review only links a PR to the selected workspace's bound repository."
+                    .to_string(),
+                url: None,
+                identity: forge.identity.clone(),
+            };
+        }
+        ForgeRepositoryState::Verified(repository) => repository,
     };
     let Some(target_head) = identity.head_revision.as_deref() else {
         return ReviewForgeProjection {
@@ -728,20 +934,88 @@ fn collect_review(selection: ReviewSelection) -> Result<ReviewSnapshot, String> 
     )
 }
 
+fn inspect_focused_checkout(
+    cwd: Option<&Path>,
+    budget: &ReviewBudget,
+) -> Result<Option<FocusedCheckout>, String> {
+    budget.check()?;
+    let Some(cwd) = cwd else {
+        return Ok(None);
+    };
+    let Ok(canonical) = cwd.canonicalize() else {
+        return Ok(None);
+    };
+    let root = match git_text(&canonical, &["rev-parse", "--show-toplevel"], budget) {
+        Ok(root) => root,
+        Err(_) => {
+            budget.check()?;
+            return Ok(None);
+        }
+    };
+    let root = root.trim();
+    if root.is_empty() {
+        return Ok(None);
+    }
+    let worktree = PathBuf::from(root);
+    let branch = match git_text(
+        &worktree,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        budget,
+    ) {
+        Ok(branch) => {
+            let trimmed = branch.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Err(_) => {
+            budget.check()?;
+            None
+        }
+    };
+    Ok(Some(FocusedCheckout { worktree, branch }))
+}
+
 fn collect_review_with_budget(
     selection: ReviewSelection,
     budget: ReviewBudget,
 ) -> Result<ReviewSnapshot, String> {
     budget.check()?;
     let Some(checkout_hint) = selection.checkout_hint() else {
-        return Ok(ReviewSnapshot::unavailable(
-            selection,
-            "The selected workspace has no repository or worktree path",
-        ));
+        let focused_checkout =
+            inspect_focused_checkout(selection.focused_tab_cwd.as_deref(), &budget)?;
+        let missing_path = selection.missing_bound_path.clone().filter(|path| {
+            matches!(
+                std::fs::metadata(path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        });
+        let reason = if let Some(path) = missing_path {
+            ReviewUnavailableReason::MissingBoundFolder {
+                path,
+                focused_checkout,
+            }
+        } else if let Some(focused) = focused_checkout {
+            ReviewUnavailableReason::FocusedTabCheckout(focused)
+        } else {
+            ReviewUnavailableReason::UnboundWorkspace
+        };
+        return Ok(ReviewSnapshot::unavailable_reason(selection, reason));
     };
-    let checkout = checkout_hint
-        .canonicalize()
-        .map_err(|_| "The selected worktree is unavailable".to_string())?;
+    let checkout = match checkout_hint.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let missing_path = checkout_hint.to_path_buf();
+            let focused_checkout =
+                inspect_focused_checkout(selection.focused_tab_cwd.as_deref(), &budget)?;
+            return Ok(ReviewSnapshot::unavailable_reason(
+                selection,
+                ReviewUnavailableReason::MissingBoundFolder {
+                    path: missing_path,
+                    focused_checkout,
+                },
+            ));
+        }
+        Err(_) => return Err("The selected worktree is unavailable".to_string()),
+    };
     let root = git_text(&checkout, &["rev-parse", "--show-toplevel"], &budget)?;
     let worktree = PathBuf::from(root.trim());
     if worktree != checkout && !checkout.starts_with(&worktree) {
@@ -785,6 +1059,7 @@ fn collect_review_with_budget(
     Ok(ReviewSnapshot {
         selection,
         repository: Some(repository),
+        unavailable_reason: None,
         files: collected.files,
         captured_at_ms: now_ms(),
         message: None,
@@ -889,7 +1164,6 @@ fn collect_changed_files(
         if safe_relative_bytes(&path) {
             let entry = files.entry(path.clone()).or_default();
             entry.path = path;
-            entry.statuses.push("untracked".to_string());
             entry.layers.insert(ChangeLayer::Untracked);
         }
     }
@@ -1438,6 +1712,8 @@ mod tests {
                 workspace_origin: origin.to_string(),
                 repository_hint: Some(self.0.clone()),
                 worktree_hint: Some(self.0.clone()),
+                missing_bound_path: None,
+                focused_tab_cwd: None,
                 linked_task: Some("#29".to_string()),
             }
         }
@@ -1834,13 +2110,25 @@ mod tests {
             }),
         };
         assert_eq!(
-            validated_forge_projection(&exact, Some(repository)).url,
+            validated_forge_projection(&exact, ForgeRepositoryState::Verified(repository)).url,
             exact.url
         );
+        assert!(
+            validated_forge_projection(&exact, ForgeRepositoryState::Loading)
+                .summary
+                .contains("Checking Review and PR")
+        );
+        let unbound_forge = validated_forge_projection(&exact, ForgeRepositoryState::Unavailable);
+        assert_eq!(
+            unbound_forge.summary,
+            "PR association unavailable for this workspace"
+        );
+        assert_eq!(unbound_forge.url, None);
 
         let mut mismatched = exact.clone();
         mismatched.identity.as_mut().unwrap().checkout_root = PathBuf::from("/tmp/other-worktree");
-        let projected = validated_forge_projection(&mismatched, Some(repository));
+        let projected =
+            validated_forge_projection(&mismatched, ForgeRepositoryState::Verified(repository));
         assert_eq!(
             projected.summary,
             "PR association is for a different checkout"
@@ -1850,26 +2138,32 @@ mod tests {
         mismatched.identity.as_mut().unwrap().checkout_root = repository.worktree.clone();
         mismatched.identity.as_mut().unwrap().branch = "other-branch".into();
         assert_eq!(
-            validated_forge_projection(&mismatched, Some(repository)).url,
+            validated_forge_projection(&mismatched, ForgeRepositoryState::Verified(repository)).url,
             None
         );
 
         mismatched.identity.as_mut().unwrap().branch = repository.branch.clone();
         mismatched.identity.as_mut().unwrap().head_revision = Some("f".repeat(40));
         assert_eq!(
-            validated_forge_projection(&mismatched, Some(repository)).url,
+            validated_forge_projection(&mismatched, ForgeRepositoryState::Verified(repository)).url,
             None
         );
 
         mismatched.identity.as_mut().unwrap().head_revision = None;
-        assert!(validated_forge_projection(&mismatched, Some(repository))
-            .summary
-            .contains("HEAD unverified"));
+        assert!(validated_forge_projection(
+            &mismatched,
+            ForgeRepositoryState::Verified(repository)
+        )
+        .summary
+        .contains("HEAD unverified"));
 
         mismatched.identity.as_mut().unwrap().remote = true;
-        assert!(validated_forge_projection(&mismatched, Some(repository))
-            .summary
-            .contains("remote pane"));
+        assert!(validated_forge_projection(
+            &mismatched,
+            ForgeRepositoryState::Verified(repository)
+        )
+        .summary
+        .contains("remote pane"));
     }
 
     #[test]
@@ -1948,5 +2242,327 @@ mod tests {
             &snapshot.selection,
             "repository unavailable"
         ));
+    }
+
+    #[test]
+    fn unbound_workspace_explains_missing_binding_and_next_step() {
+        let plain_dir = std::env::temp_dir().join(format!(
+            "taarof-review-plain-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        let selection = ReviewSelection {
+            machine: "test-machine".to_string(),
+            workspace_origin: "unbound-ws".to_string(),
+            repository_hint: None,
+            worktree_hint: None,
+            missing_bound_path: None,
+            focused_tab_cwd: Some(plain_dir.clone()),
+            linked_task: None,
+        };
+
+        let snapshot = collect_review(selection).unwrap();
+        std::fs::remove_dir_all(&plain_dir).unwrap();
+
+        assert!(snapshot.repository.is_none());
+        assert_eq!(
+            snapshot.unavailable_reason,
+            Some(ReviewUnavailableReason::UnboundWorkspace)
+        );
+        assert_eq!(
+            snapshot.identity_label(),
+            "test-machine · unbound workspace"
+        );
+        assert_eq!(
+            snapshot.revisions_label(),
+            "Workspace not bound to a repository"
+        );
+        let message = snapshot.message.as_deref().unwrap();
+        assert!(message.contains("not bound to a repository"));
+        assert!(message.contains("new workspace"));
+        assert!(!message.contains("no repository or worktree path"));
+    }
+
+    #[test]
+    fn missing_bound_folder_is_distinguished_from_unbound_for_restored_and_live_workspaces() {
+        let missing_path = std::env::temp_dir().join(format!(
+            "taarof-review-missing-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let restored = ReviewSelection {
+            machine: "test-machine".to_string(),
+            workspace_origin: "restored-missing".to_string(),
+            repository_hint: None,
+            worktree_hint: None,
+            missing_bound_path: Some(missing_path.clone()),
+            focused_tab_cwd: None,
+            linked_task: None,
+        };
+        let restored_snapshot = collect_review(restored).unwrap();
+
+        assert!(restored_snapshot.repository.is_none());
+        assert_eq!(
+            restored_snapshot.unavailable_reason,
+            Some(ReviewUnavailableReason::MissingBoundFolder {
+                path: missing_path.clone(),
+                focused_checkout: None,
+            })
+        );
+        assert_eq!(
+            restored_snapshot.identity_label(),
+            format!("test-machine · missing folder · {}", missing_path.display())
+        );
+        assert_eq!(restored_snapshot.revisions_label(), "Bound folder missing");
+        let restored_message = restored_snapshot.message.as_deref().unwrap();
+        assert!(restored_message.contains("bound folder no longer exists"));
+        assert!(restored_message.contains(&missing_path.display().to_string()));
+        assert!(restored_message.contains("Create a workspace"));
+
+        let live_deleted = ReviewSelection {
+            machine: "test-machine".to_string(),
+            workspace_origin: "live-missing".to_string(),
+            repository_hint: Some(missing_path.clone()),
+            worktree_hint: Some(missing_path.clone()),
+            missing_bound_path: None,
+            focused_tab_cwd: None,
+            linked_task: None,
+        };
+        let live_snapshot = collect_review(live_deleted).unwrap();
+        assert_eq!(
+            live_snapshot.unavailable_reason,
+            restored_snapshot.unavailable_reason
+        );
+        assert_eq!(live_snapshot.message, restored_snapshot.message);
+    }
+
+    #[test]
+    fn focused_tab_checkout_is_named_without_switching_review_pinning() {
+        let focused_repo = TempRepo::new("focused-checkout");
+        run(&focused_repo.0, &["switch", "-c", "feature/review-demo"]);
+        let nested = focused_repo.0.join("sub/dir");
+        std::fs::create_dir_all(&nested).unwrap();
+        let canonical_root = focused_repo.0.canonicalize().unwrap();
+
+        let unbound_with_focused = ReviewSelection {
+            machine: "test-machine".to_string(),
+            workspace_origin: "unbound-focused".to_string(),
+            repository_hint: None,
+            worktree_hint: None,
+            missing_bound_path: None,
+            focused_tab_cwd: Some(nested.clone()),
+            linked_task: None,
+        };
+        let snapshot = collect_review(unbound_with_focused).unwrap();
+        assert!(snapshot.repository.is_none());
+        assert_eq!(
+            snapshot.unavailable_reason,
+            Some(ReviewUnavailableReason::FocusedTabCheckout(
+                FocusedCheckout {
+                    worktree: canonical_root.clone(),
+                    branch: Some("feature/review-demo".to_string()),
+                }
+            ))
+        );
+        assert_eq!(
+            snapshot.identity_label(),
+            "test-machine · unbound workspace"
+        );
+        let message = snapshot.message.as_deref().unwrap();
+        assert!(message.contains("not bound to a repository"));
+        assert!(message.contains(&canonical_root.display().to_string()));
+        assert!(message.contains("feature/review-demo"));
+        assert!(message.contains("Create a workspace from it to review."));
+
+        let missing_path = std::env::temp_dir().join(format!(
+            "taarof-review-missing-focused-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let missing_with_focused = ReviewSelection {
+            machine: "test-machine".to_string(),
+            workspace_origin: "missing-focused".to_string(),
+            repository_hint: None,
+            worktree_hint: None,
+            missing_bound_path: Some(missing_path.clone()),
+            focused_tab_cwd: Some(nested),
+            linked_task: None,
+        };
+        let missing_snapshot = collect_review(missing_with_focused).unwrap();
+        let missing_message = missing_snapshot.message.as_deref().unwrap();
+        assert!(missing_message.contains(&missing_path.display().to_string()));
+        assert!(missing_message.contains(&canonical_root.display().to_string()));
+        assert!(missing_message.contains("feature/review-demo"));
+        assert_ne!(missing_message, message);
+
+        // A valid bound workspace stays pinned to its own repository even when
+        // the focused tab is inside a different checkout.
+        let bound_repo = TempRepo::new("bound-pinned");
+        let mut pinned_selection = bound_repo.selection("pinned-ws");
+        pinned_selection.focused_tab_cwd = Some(focused_repo.0.clone());
+        let pinned_snapshot = collect_review(pinned_selection).unwrap();
+        assert_eq!(
+            pinned_snapshot.repository.as_ref().unwrap().worktree,
+            bound_repo.0.canonicalize().unwrap()
+        );
+        assert!(pinned_snapshot.unavailable_reason.is_none());
+    }
+
+    #[test]
+    fn focused_tab_detached_head_is_described_clearly() {
+        let focused_repo = TempRepo::new("focused-detached");
+        run(&focused_repo.0, &["checkout", "--detach", "HEAD"]);
+        let canonical_root = focused_repo.0.canonicalize().unwrap();
+        let selection = ReviewSelection {
+            machine: "test-machine".to_string(),
+            workspace_origin: "unbound-detached".to_string(),
+            repository_hint: None,
+            worktree_hint: None,
+            missing_bound_path: None,
+            focused_tab_cwd: Some(focused_repo.0.clone()),
+            linked_task: None,
+        };
+
+        let snapshot = collect_review(selection).unwrap();
+        let message = snapshot.message.as_deref().unwrap();
+        assert!(message.contains(&canonical_root.display().to_string()));
+        assert!(message.contains("(detached HEAD)"));
+        assert!(message.contains("Create a workspace from it to review."));
+    }
+
+    #[test]
+    fn untracked_detail_label_mentions_untracked_once() {
+        let repo = TempRepo::new("untracked-label");
+        std::fs::write(repo.0.join("plain-new.txt"), "hello\n").unwrap();
+        std::fs::write(
+            repo.0.join("oversized-new.txt"),
+            vec![b'x'; MAX_DIFF_BYTES + 1],
+        )
+        .unwrap();
+        std::fs::write(repo.0.join("binary-new.bin"), [0, 1, 2, 3]).unwrap();
+        std::fs::write(repo.0.join("tracked.txt"), "modified\n").unwrap();
+
+        let snapshot = collect_review(repo.selection("untracked-label")).unwrap();
+        let plain = snapshot
+            .files
+            .iter()
+            .find(|file| file.path == b"plain-new.txt")
+            .unwrap();
+        let oversized = snapshot
+            .files
+            .iter()
+            .find(|file| file.path == b"oversized-new.txt")
+            .unwrap();
+        let binary = snapshot
+            .files
+            .iter()
+            .find(|file| file.path == b"binary-new.bin")
+            .unwrap();
+        let tracked = snapshot
+            .files
+            .iter()
+            .find(|file| file.path == b"tracked.txt")
+            .unwrap();
+
+        assert_eq!(plain.detail_label(), "untracked");
+        assert_eq!(oversized.detail_label(), "untracked · oversized");
+        assert_eq!(binary.detail_label(), "untracked · binary");
+        assert_eq!(tracked.detail_label(), "M · unstaged");
+    }
+
+    #[test]
+    fn selection_from_state_captures_missing_bound_path_and_local_focused_cwd_only() {
+        let mut state = AppState::new();
+        let ws_id = state.workspaces[0].id;
+        state.workspaces[0].missing_repo_path = Some("/missing/worktree".to_string());
+        let tab_id = 42;
+        let pane_id = 7;
+        state.workspaces[0].tabs.push(crate::Tab {
+            id: tab_id,
+            name: "Shell".to_string(),
+            work_origin: crate::workspace::new_tab_work_origin(),
+            kind: crate::TabKind::Terminal,
+            panes: Box::new(crate::pane::PaneNode::Stub { pane_id }),
+            focused_pane_id: pane_id,
+            next_pane_id: pane_id + 1,
+            pane_zoom: None,
+            close_on_exit: true,
+            respawn_on_exit: None,
+            agent_running: false,
+            agent_name: None,
+            agent_session_id: None,
+            agent_pane_id: None,
+            listening_ports: Vec::new(),
+            listening_ports_updated_at_unix_ms: None,
+            socket_agent_activity: None,
+            pane_agent_activity: std::collections::HashMap::new(),
+            pane_explicit_observation: std::collections::HashMap::new(),
+            pane_turn: std::collections::HashMap::new(),
+            agent_activity: None,
+            needs_attention: false,
+            notified: false,
+            notification_msg: None,
+            notification_pane_id: None,
+            pane_last_notified: std::collections::HashMap::new(),
+            workspace_action: None,
+            discovery_cwd: None,
+            discovered_actions: Vec::new(),
+            task_buttons: Vec::new(),
+            tracking_data: None,
+        });
+        state.workspaces[0].active_tab = tab_id;
+        state.active_workspace = ws_id;
+        state.headless_panes.insert(
+            (tab_id, pane_id),
+            crate::runtime::HeadlessPaneState {
+                work_origin: crate::pane::new_pane_work_origin(),
+                location_state: crate::pane::PaneLocationState {
+                    cwd: Some("/local/checkout".to_string()),
+                    cwd_host: None,
+                    updated_at_unix_ms: None,
+                },
+                ..crate::runtime::HeadlessPaneState::default()
+            },
+        );
+
+        let selection = selection_from_state(&state).unwrap();
+        assert_eq!(
+            selection.missing_bound_path.as_deref(),
+            Some(Path::new("/missing/worktree"))
+        );
+        assert_eq!(
+            selection.focused_tab_cwd.as_deref(),
+            Some(Path::new("/local/checkout"))
+        );
+
+        // A shell title-derived tilde path (`~/...`) expands to the local home
+        // directory so worker-side Git discovery finds the focused checkout.
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                state
+                    .headless_pane_mut(tab_id, pane_id)
+                    .unwrap()
+                    .location_state
+                    .cwd = Some("~/demo-checkout".to_string());
+                let tilde_selection = selection_from_state(&state).unwrap();
+                assert_eq!(
+                    tilde_selection.focused_tab_cwd.as_deref(),
+                    Some(Path::new(&format!(
+                        "{}/demo-checkout",
+                        home.trim_end_matches('/')
+                    )))
+                );
+            }
+        }
+
+        // A remote pane must never leak a local focused_tab_cwd.
+        state
+            .headless_pane_mut(tab_id, pane_id)
+            .unwrap()
+            .process_state
+            .remote_shell = true;
+        let remote_selection = selection_from_state(&state).unwrap();
+        assert_eq!(remote_selection.focused_tab_cwd, None);
     }
 }

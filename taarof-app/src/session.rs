@@ -314,6 +314,9 @@ pub struct SavedWorkspace {
     pub is_worktree: bool,
     #[serde(default)]
     pub working_tree_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub missing_repo_path: Option<String>,
     #[serde(default)]
     pub branch_name: Option<String>,
     #[serde(default)]
@@ -1371,6 +1374,7 @@ fn load_v2_from_str(content: &str) -> Option<SessionStateV2> {
             repo_root: None,
             is_worktree: false,
             working_tree_path: None,
+            missing_repo_path: None,
             branch_name: None,
             linked_issue: None,
             tabs: v1.tabs,
@@ -1775,6 +1779,7 @@ mod tests {
                     repo_root: None,
                     is_worktree: false,
                     working_tree_path: None,
+                    missing_repo_path: None,
                     branch_name: None,
                     linked_issue: None,
                     tabs: Vec::new(),
@@ -1790,6 +1795,7 @@ mod tests {
                     repo_root: None,
                     is_worktree: false,
                     working_tree_path: None,
+                    missing_repo_path: None,
                     branch_name: None,
                     linked_issue: None,
                     tabs: vec![SavedTab {

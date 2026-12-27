@@ -18,6 +18,8 @@ pub struct Workspace {
     pub repo_root: Option<String>,
     pub is_worktree: bool,
     pub working_tree_path: Option<String>,
+    /// Saved repository or worktree path that no longer existed on restore.
+    pub missing_repo_path: Option<String>,
     pub branch_name: Option<String>,
     pub linked_issue: Option<String>,
     pub env_vars: HashMap<String, String>,
