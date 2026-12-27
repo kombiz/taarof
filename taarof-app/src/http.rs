@@ -3207,33 +3207,60 @@ mod tests {
         ] {
             let (app, mut rx) = test_router_with_gates(control, local);
             tokio::spawn(async move {
-                let Some(HttpBridgeRequest::QueryState { reply }) = rx.recv().await else {
-                    panic!("expected state request")
-                };
-                reply
-                    .send(serde_json::json!({"workspaces":[{"tabs":[{"panes":[
-                        {"pty_capability":"raw_pty","attach_supported":true},
-                        {"pty_capability":"legacy_snapshot"}
-                    ]}]}]}))
-                    .unwrap();
+                let panes = serde_json::json!([
+                    {"pty_capability":"raw_pty","attach_supported":true},
+                    {"pty_capability":"legacy_snapshot"}
+                ]);
+                let tabs = serde_json::json!([{"panes": panes}]);
+                let workspaces = serde_json::json!([{"tabs": tabs}]);
+                while let Some(request) = rx.recv().await {
+                    match request {
+                        HttpBridgeRequest::QueryState { reply } => {
+                            let _ = reply.send(serde_json::json!({"workspaces": workspaces}));
+                        }
+                        HttpBridgeRequest::QueryStateProjection { projection, reply } => {
+                            let payload = match projection {
+                                crate::api::StateProjection::Workspaces => workspaces.clone(),
+                                crate::api::StateProjection::Tabs => tabs.clone(),
+                                crate::api::StateProjection::Panes => panes.clone(),
+                            };
+                            let _ = reply.send(payload);
+                        }
+                        _ => panic!("unexpected bridge request"),
+                    }
+                }
             });
-            let response = app
-                .oneshot(
-                    Request::get("/api/v1/state")
-                        .header("authorization", "Bearer secret")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let bytes = axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            let panes = &body["data"]["workspaces"][0]["tabs"][0]["panes"];
-            assert_eq!(panes[0]["pty_capability"], expected);
-            assert_eq!(panes[0]["attach_supported"], true);
-            assert_eq!(panes[1]["pty_capability"], "legacy_snapshot");
+            for uri in [
+                "/api/v1/state",
+                "/api/v1/workspaces",
+                "/api/v1/tabs",
+                "/api/v1/panes",
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(uri)
+                            .header("authorization", "Bearer secret")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let panes = match uri {
+                    "/api/v1/state" => &body["data"]["workspaces"][0]["tabs"][0]["panes"],
+                    "/api/v1/workspaces" => &body["data"][0]["tabs"][0]["panes"],
+                    "/api/v1/tabs" => &body["data"][0]["panes"],
+                    "/api/v1/panes" => &body["data"],
+                    _ => unreachable!(),
+                };
+                assert_eq!(panes[0]["pty_capability"], expected, "{uri}");
+                assert_eq!(panes[0]["attach_supported"], true, "{uri}");
+                assert_eq!(panes[1]["pty_capability"], "legacy_snapshot", "{uri}");
+            }
         }
     }
 

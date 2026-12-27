@@ -473,8 +473,12 @@ impl TerminalStateModel {
                 self.join_previous = false;
             }
             '\t' => {
-                // HT moves without erasing intervening cells or wrapping.
-                self.cursor.col = ((self.cursor.col / 8 + 1) * 8).min(self.cols.saturating_sub(1));
+                // HT moves without erasing intervening cells or wrapping;
+                // preserve the deferred-wrap column when already past the last cell.
+                if self.cursor.col < self.cols {
+                    self.cursor.col =
+                        ((self.cursor.col / 8 + 1) * 8).min(self.cols.saturating_sub(1));
+                }
                 self.join_previous = false;
             }
             '\x08' => {
@@ -991,6 +995,13 @@ mod tests {
         let mut model = TerminalStateModel::new(12, 2);
         model.feed(b"abcdefghij\rX\tY\tZ");
         assert_eq!(model.projection().unwrap().visible_text[0], "XbcdefghYj Z");
+
+        let mut wrap = TerminalStateModel::new(80, 2);
+        wrap.feed(&[b'x'; 80]);
+        wrap.feed(b"\tnext");
+        let projection = wrap.projection().unwrap();
+        assert_eq!(projection.visible_text[0], "x".repeat(80));
+        assert_eq!(projection.visible_text[1], "next");
     }
 
     #[test]

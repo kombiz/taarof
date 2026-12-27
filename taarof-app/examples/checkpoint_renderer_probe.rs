@@ -182,6 +182,10 @@ fn main() {
     }
     let mut cases: Vec<(String, Vec<u8>)> = vec![
         ("default_tab".into(), b"PASS\tjob-42".to_vec()),
+        (
+            "tab_at_deferred_wrap".into(),
+            format!("{}\tnext", "x".repeat(40)).into_bytes(),
+        ),
         ("reverse_spaces".into(), b"A\x1b[7m   \x1b[0mB".to_vec()),
         (
             "alternate_return_before_combining".into(),
