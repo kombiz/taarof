@@ -33,6 +33,13 @@ CONTRACTS = {
     },
 }
 
+# SHA-256 over just the heavy native streams, in round then pane order.
+TERMINAL_DIGESTS = {
+    8: "6d4cd0346569c1b36c37e35a78aa826bb24f25b17cf327282ce47c8c9ad45035",
+    32: "466fb3c55e650c4d998014dd0a54916e38c9a51e623fdd12cdda106c5cf282da",
+    64: "0084cd3438b4f6319e48621fceff57df106a53b5754f68ebf587c2184058c1f1",
+}
+
 
 def command_output(*command: str, cwd: Path | None = None) -> str:
     result = subprocess.run(
@@ -76,6 +83,26 @@ def cpu_model() -> str:
 
 
 def expected_sample(workload: str, iterations: int) -> dict[str, int | str]:
+    if workload == "terminal-profile":
+        panes = iterations
+        return {
+            "workload": workload,
+            "fixture": "pty-v1",
+            "panes": panes,
+            "heavy": panes // 8,
+            "native_receivers": panes,
+            "stalled_observers": 1,
+            "cols": 80,
+            "rows": 24,
+            "rounds": 640,
+            "block_bytes": 8192,
+            "period_ms": 8,
+            "pipe_bytes": 4096,
+            "native_bytes": 640 * 8192 * (panes // 8),
+            "native_sha256": TERMINAL_DIGESTS[panes],
+            "replay_suffix_bytes": 9 * 8192 + 31,
+            "final_state_hash": "sha256:82ea63cf578c0ff1113834568ecb5f08a6e942b62f63be951cf8b9a1ba696aae",
+        }
     contract = CONTRACTS[workload]
     return {
         "workload": workload,
@@ -105,6 +132,24 @@ def run_sample(binary: Path, workload: str, iterations: int) -> dict[str, int | 
     elapsed_ns = sample.get("elapsed_ns")
     if not isinstance(elapsed_ns, int) or elapsed_ns <= 0:
         raise RuntimeError(f"{workload} emitted invalid elapsed_ns: {elapsed_ns!r}")
+    if workload == "terminal-profile":
+        for key in ("observer_released_ns", "recovery_ns", "replay_ns", "cpu_ns"):
+            if type(sample.get(key)) is not int or sample[key] <= 0:
+                raise RuntimeError(f"invalid terminal measurement: {key}")
+        cost = sample.get("checkpoint")
+        if not isinstance(cost, dict) or any(
+            type(cost.get(key)) is not int or cost[key] <= 0
+            for key in ("checkpoint_ns", "hash_under_lock_ns", "serialize_ns", "ansi_bytes",
+                        "base64_bytes", "json_bytes")
+        ):
+            raise RuntimeError("invalid checkpoint measurements")
+        probes = sample.get("sibling_roundtrip_ns")
+        if not isinstance(probes, list) or len(probes) != 8 or any(
+            type(ns) is not int or ns <= 0 for ns in probes
+        ):
+            raise RuntimeError("expected eight completed sibling probes")
+        if sample["observer_released_ns"] > elapsed_ns:
+            raise RuntimeError("observer was not released during output")
     return sample
 
 
@@ -126,20 +171,26 @@ def record(
     ci_event_name: str | None,
     ci_head_sha: str | None,
     ci_base_sha: str | None,
+    terminal: bool = False,
 ) -> dict[str, object]:
     repo = Path(__file__).resolve().parents[1]
     source_sha, source_dirty = source_identity(repo)
     workloads = []
-    for workload, contract in CONTRACTS.items():
-        iterations = int(contract["iterations"])
+    cases = (
+        [("terminal-profile", panes) for panes in TERMINAL_DIGESTS]
+        if terminal
+        else [(name, int(c["iterations"])) for name, c in CONTRACTS.items()]
+    )
+    for workload, iterations in cases:
+        expected = expected_sample(workload, iterations)
         warmup_samples = [run_sample(binary, workload, iterations) for _ in range(warmups)]
         samples = [run_sample(binary, workload, iterations) for _ in range(repetitions)]
         workloads.append(
             {
                 "workload": workload,
-                "fixture": contract["fixture"],
-                "iterations": iterations,
-                "expected": expected_sample(workload, iterations),
+                "fixture": expected["fixture"],
+                "panes" if terminal else "iterations": iterations,
+                "expected": expected,
                 "warmup_samples": warmup_samples,
                 "samples": samples,
                 "summary": summarize(samples),
@@ -147,7 +198,7 @@ def record(
         )
 
     baseline = {
-        "schema": SCHEMA,
+        "schema": "taarof.terminal-profile.v1" if terminal else SCHEMA,
         "captured_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "source_sha": source_sha,
         "source_dirty": source_dirty,
@@ -191,6 +242,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--warmups", type=int, default=1)
     parser.add_argument("--repetitions", type=int, default=5)
+    parser.add_argument("--terminal", action="store_true", help="profile 8, 32 and 64 PTYs")
     parser.add_argument("--ci-event-name")
     parser.add_argument("--ci-head-sha")
     parser.add_argument("--ci-base-sha")
@@ -214,6 +266,7 @@ def main() -> int:
             args.ci_event_name,
             args.ci_head_sha,
             args.ci_base_sha,
+            args.terminal,
         )
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f"performance baseline failed: {error}", file=sys.stderr)

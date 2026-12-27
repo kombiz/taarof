@@ -1,0 +1,24 @@
+name: Install Rust
+description: Install the Rust version that rust-toolchain.toml names
+inputs:
+  components:
+    description: Comma-separated extra components
+    default: ""
+  targets:
+    description: Comma-separated extra targets
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Read rust-toolchain.toml
+      id: rust
+      shell: bash
+      run: sed -n 's/^channel = "\(.*\)"$/channel=\1/p' rust-toolchain.toml >> "$GITHUB_OUTPUT"
+
+    # Pin a commit from the action's master branch: commits on its version branches get deleted.
+    # An empty toolchain fails the step.
+    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      with:
+        toolchain: ${{ steps.rust.outputs.channel }}
+        components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}

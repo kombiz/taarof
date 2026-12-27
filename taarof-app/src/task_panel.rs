@@ -1544,20 +1544,18 @@ impl TaskPanel {
                 }
             }
             if let Some(current) = next.current_task.as_mut() {
+                let not_listed = if current.resolved {
+                    crate::work_ledger::CanonicalTaskState::Unknown
+                } else {
+                    crate::work_ledger::CanonicalTaskState::Absent
+                };
                 let canonical = next
                     .tasks
                     .iter()
                     .find(|task| task.id == current.id)
-                    .map_or_else(
-                        || {
-                            if current.resolved {
-                                crate::work_ledger::CanonicalTaskState::Unknown
-                            } else {
-                                crate::work_ledger::CanonicalTaskState::Absent
-                            }
-                        },
-                        |task| crate::work_ledger::CanonicalTaskState::from_status(&task.status),
-                    );
+                    .map_or(not_listed, |task| {
+                        crate::work_ledger::CanonicalTaskState::from_status(&task.status)
+                    });
                 current.truth = crate::work_ledger::task_truth_for_pane_task_with(
                     &st,
                     &metadata,

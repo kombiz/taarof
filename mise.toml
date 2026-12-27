@@ -82,6 +82,13 @@ run = [
   'python3 testing/record-performance-baseline.py --binary "${CARGO_TARGET_DIR:-taarof-app/target}/release/examples/performance_harness" --output "${PERFORMANCE_BASELINE_OUTPUT:-taarof-app/target/performance-baseline.json}"',
 ]
 
+[tasks."performance:terminal"]
+description = "Profile native PTY delivery and stalled WebSocket recovery at 8, 32 and 64 panes"
+run = [
+  "cargo build --locked --release --manifest-path taarof-app/Cargo.toml --example performance_harness --features harness",
+  'python3 testing/record-performance-baseline.py --terminal --binary "${CARGO_TARGET_DIR:-taarof-app/target}/release/examples/performance_harness" --output "${TERMINAL_PROFILE_OUTPUT:-taarof-app/target/terminal-profile.json}"',
+]
+
 [tasks.test]
 depends = ["web:build"]
 description = "Run app and web tests"
