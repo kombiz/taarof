@@ -19,9 +19,9 @@ The release scope is in `V1.md`.
 | #26 | GTK callback baseline from #23 | #26 asks for before and after numbers. The "before" does not exist yet. |
 | #31 | #96 | #31 needs remote agent state and traffic counts. #96 produces both. |
 | #21 | #23, #26, #30, #31, #32, #42 | It is the roadmap. It closes when its child issues close. |
-| Release 0.2.0 | #114, #118, #42, #35 | #114 protects the runner that publishes releases. The rest are the known fixes chosen for this release. |
+| Release 0.2.0 | #114, #42, #35 | #114 protects the runner that publishes releases. The rest are the known fixes chosen for this release. |
 
-Not blocked: #10, #23, #30, #32, #42, #44, #96, #118, #119 and #122.
+Not blocked: #10, #23, #30, #32, #42, #44, #96, #119 and #122.
 
 Suggested order, not a hard block:
 
