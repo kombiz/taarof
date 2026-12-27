@@ -391,8 +391,8 @@ export interface PaneSnapshot {
   attach_supported?: boolean;
   attach_kind?: PaneAttachKind;
   attach_unavailable_reason?: string | null;
-  // Server-advertised transport capability (api.rs): "raw_pty" for broker-owned
-  // panes (raw pty/ws attach available), "legacy_snapshot" otherwise.
+  // Server-advertised transport capability (api.rs/http.rs): "raw_pty" for
+  // broker-owned panes when this listener permits raw PTY, "legacy_snapshot" otherwise.
   pty_capability?: "raw_pty" | "legacy_snapshot";
   cols?: number;
   rows?: number;
