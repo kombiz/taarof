@@ -68,7 +68,7 @@ fn focused_tab_local_cwd(state: &AppState) -> Option<PathBuf> {
                 .get(&tab.id)
                 .and_then(|pending| pending.saved.local_cwd_for_pane(pane_id))
         })
-        .map(PathBuf::from)
+        .map(|cwd| PathBuf::from(crate::terminal::expand_local_path(&cwd)))
 }
 
 pub(crate) fn selection_from_state(state: &AppState) -> Option<ReviewSelection> {
@@ -585,6 +585,14 @@ impl ReviewPanel {
         let focused_cwd_changed_while_unbound =
             self.snapshot.borrow().as_ref().is_some_and(|snapshot| {
                 snapshot.repository.is_none()
+                    && matches!(
+                        snapshot.unavailable_reason,
+                        Some(
+                            ReviewUnavailableReason::UnboundWorkspace
+                                | ReviewUnavailableReason::MissingBoundFolder { .. }
+                                | ReviewUnavailableReason::FocusedTabCheckout(_)
+                        )
+                    )
                     && snapshot.selection.same_workspace_binding(&selection)
                     && snapshot.selection.focused_tab_cwd != selection.focused_tab_cwd
             });
@@ -974,7 +982,13 @@ fn collect_review_with_budget(
     let Some(checkout_hint) = selection.checkout_hint() else {
         let focused_checkout =
             inspect_focused_checkout(selection.focused_tab_cwd.as_deref(), &budget)?;
-        let reason = if let Some(path) = selection.missing_bound_path.clone() {
+        let missing_path = selection.missing_bound_path.clone().filter(|path| {
+            matches!(
+                std::fs::metadata(path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        });
+        let reason = if let Some(path) = missing_path {
             ReviewUnavailableReason::MissingBoundFolder {
                 path,
                 focused_checkout,
@@ -2521,6 +2535,26 @@ mod tests {
             selection.focused_tab_cwd.as_deref(),
             Some(Path::new("/local/checkout"))
         );
+
+        // A shell title-derived tilde path (`~/...`) expands to the local home
+        // directory so worker-side Git discovery finds the focused checkout.
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                state
+                    .headless_pane_mut(tab_id, pane_id)
+                    .unwrap()
+                    .location_state
+                    .cwd = Some("~/demo-checkout".to_string());
+                let tilde_selection = selection_from_state(&state).unwrap();
+                assert_eq!(
+                    tilde_selection.focused_tab_cwd.as_deref(),
+                    Some(Path::new(&format!(
+                        "{}/demo-checkout",
+                        home.trim_end_matches('/')
+                    )))
+                );
+            }
+        }
 
         // A remote pane must never leak a local focused_tab_cwd.
         state

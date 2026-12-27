@@ -410,7 +410,10 @@ pub(crate) enum RestoredWorkspaceGitState {
 }
 
 pub(crate) fn probe_restored_workspace_git(discovery_path: &str) -> RestoredWorkspaceGitState {
-    if !std::path::Path::new(discovery_path).exists() {
+    if matches!(
+        std::fs::metadata(discovery_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
         return RestoredWorkspaceGitState::MissingDirectory(discovery_path.to_string());
     }
     RestoredWorkspaceGitState::Found(git::discover(discovery_path))
