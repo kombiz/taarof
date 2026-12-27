@@ -24,6 +24,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 mod auth;
 mod pane_attach;
 mod pty;
+#[cfg(feature = "harness")]
+pub use self::pty::profile as pty_profile;
 mod web_assets;
 
 pub use self::auth::{cleanup_token_file, token_path};
@@ -1293,9 +1295,8 @@ pub fn build_router(
 }
 
 /// Build a router with explicit control/loopback gates for the PTY adapter
-/// tests. Lives in the module body (not `mod tests`) so the `pty` submodule's
-/// tests can reach it.
-#[cfg(test)]
+/// tests and the in-memory performance fixture.
+#[cfg(any(test, feature = "harness"))]
 pub(super) fn test_router_with_gates(
     control_enabled: bool,
     bind_is_loopback: bool,
