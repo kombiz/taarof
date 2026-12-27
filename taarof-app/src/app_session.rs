@@ -181,6 +181,7 @@ pub(crate) fn build_session_state_v2(
                 repo_root: normalize_persisted_path(ws.repo_root.as_deref()),
                 is_worktree: ws.is_worktree,
                 working_tree_path: normalize_persisted_path(ws.working_tree_path.as_deref()),
+                missing_repo_path: normalize_persisted_path(ws.missing_repo_path.as_deref()),
                 branch_name: ws.branch_name.clone(),
                 linked_issue: ws.linked_issue.clone(),
                 tabs,

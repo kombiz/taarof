@@ -6331,6 +6331,7 @@ pub(crate) mod tests {
             repo_root: Some("/tmp/repo".to_string()),
             is_worktree: true,
             working_tree_path: Some("/tmp/repo-feature".to_string()),
+            missing_repo_path: None,
             branch_name: Some("feature/reuse".to_string()),
             linked_issue: None,
             env_vars: HashMap::new(),

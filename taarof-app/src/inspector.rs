@@ -1124,6 +1124,7 @@ mod tests {
             repo_root,
             is_worktree: false,
             working_tree_path: None,
+            missing_repo_path: None,
             branch_name: Some("main".into()),
             linked_issue: None,
             env_vars: HashMap::new(),
