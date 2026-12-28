@@ -118,6 +118,12 @@ pub(crate) struct TranscriptState {
     pub session_id: String,
     /// Last assistant message text (raw markdown), if any.
     pub last_message: Option<String>,
+    /// Bounded final assistant text for this native turn only. Separate from
+    /// last_message so an old reply or tool-step preamble cannot become a
+    /// completion notification. Unknown finality leaves this absent.
+    pub completion_reply: Option<String>,
+    /// Agent PID and start time observed by the existing off-thread tracker.
+    pub process_generation: Option<(i32, u64)>,
     /// Distinct files the agent touched, most-recent-last, capped.
     pub files_touched: Vec<String>,
     /// Files the agent created or edited (not read), deduped by path keeping the
@@ -621,6 +627,16 @@ pub(crate) trait TranscriptAdapter: Send + Sync {
     /// Normalised agent kind this adapter handles, e.g. `claude`.
     fn agent_kind(&self) -> &'static str;
 
+    /// Native identity evidence, including the marker needed to clear a prior
+    /// turn. Unsupported formats must return `None`, never synthetic IDs.
+    fn native_turn_evidence(
+        &self,
+        _record: &Value,
+        _fold_at_unix_ms: u64,
+    ) -> Option<NativeTurnEvidence> {
+        None
+    }
+
     /// Resolve the transcript file for a session. Returns `None` when the file
     /// cannot be located, so unresolvable panes degrade silently.
     fn resolve_path(
@@ -634,6 +650,12 @@ pub(crate) trait TranscriptAdapter: Send + Sync {
     /// Fold complete JSONL lines into `state`, returning typed changes seen in
     /// this exact batch. The returned file list is intentionally not capped.
     fn ingest_lines(&self, lines: &[String], state: &mut TranscriptState) -> TranscriptDelta;
+}
+
+pub(crate) struct NativeTurnEvidence {
+    marker: TurnMarker,
+    id: Option<String>,
+    observed_at_unix_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -786,8 +808,30 @@ fn apply_turn_marker(
     let Some(marker) = marker else {
         return;
     };
+    if matches!(marker, TurnMarker::Started | TurnMarker::Errored) {
+        state.completion_reply = None;
+    }
     let at = record_timestamp_unix_ms(value).unwrap_or(fold_at_unix_ms);
     state.turn = PaneTurn::new(marker.phase(), at);
+}
+
+fn bounded_completion_reply(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    const LIMIT: usize = 2_000;
+    const MARKER: &str = "\n[shortened]";
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(LIMIT).collect();
+    Some(if chars.next().is_some() {
+        prefix
+            .chars()
+            .take(LIMIT - MARKER.chars().count())
+            .collect::<String>()
+            + MARKER
+    } else {
+        prefix
+    })
 }
 
 fn bounded_native_id(value: Option<&str>) -> Option<String> {
@@ -798,33 +842,25 @@ fn bounded_native_id(value: Option<&str>) -> Option<String> {
 
 fn apply_native_turn_id(
     state: &mut TranscriptState,
+    adapter: &dyn TranscriptAdapter,
     value: &Value,
-    marker: Option<TurnMarker>,
-    provider: &str,
     fold_at_unix_ms: u64,
 ) {
-    let Some(marker) = marker else {
+    let Some(evidence) = adapter.native_turn_evidence(value, fold_at_unix_ms) else {
         return;
     };
-    if marker == TurnMarker::Started
+    if evidence.marker == TurnMarker::Started
         && !matches!(state.turn.phase, crate::agents::TurnPhase::Active)
     {
         // Never let a previous turn's native identity bleed into a new turn
         // whose provider record is missing or malformed.
         state.native_turn_id = None;
     }
-    let candidate = match provider {
-        "claude" if marker == TurnMarker::Started => {
-            bounded_native_id(value.get("uuid").and_then(Value::as_str))
-        }
-        "codex" => bounded_native_id(value.pointer("/payload/turn_id").and_then(Value::as_str)),
-        _ => None,
-    };
-    if let Some(id) = candidate {
+    if let Some(id) = bounded_native_id(evidence.id.as_deref()) {
         state.native_turn_id = Some(ProviderNativeTurnId {
-            provider: provider.to_string(),
+            provider: adapter.agent_kind().to_string(),
             id,
-            observed_at_unix_ms: record_timestamp_unix_ms(value).unwrap_or(fold_at_unix_ms),
+            observed_at_unix_ms: evidence.observed_at_unix_ms,
         });
     }
 }
@@ -1072,7 +1108,13 @@ fn command_basename(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn process_matches_agent(pid: i32, agent: &str) -> bool {
+/// Native process identity shared by transcript and runtime generation probes.
+/// Wrapper arguments beyond the script position cannot establish agent identity.
+pub(crate) fn native_process_matches_agent(
+    agent: &str,
+    comm: Option<&str>,
+    argv: Option<&[String]>,
+) -> bool {
     let aliases: &[&str] = match agent {
         "claude" => &["claude"],
         "codex" => &["codex"],
@@ -1080,16 +1122,18 @@ fn process_matches_agent(pid: i32, agent: &str) -> bool {
         "kimi" => &["kimi", "kimi-code"],
         _ => return false,
     };
-    crate::agents::get_process_comm(pid)
-        .into_iter()
-        .chain(
-            crate::agents::get_process_cmdline(pid)
-                .into_iter()
-                .flatten()
-                .take(2),
-        )
-        .map(|value| command_basename(&value))
+    comm.into_iter()
+        .chain(argv.into_iter().flatten().take(2).map(String::as_str))
+        .map(command_basename)
         .any(|candidate| aliases.contains(&candidate.as_str()))
+}
+
+fn process_matches_agent(pid: i32, agent: &str) -> bool {
+    native_process_matches_agent(
+        agent,
+        crate::agents::get_process_comm(pid).as_deref(),
+        crate::agents::get_process_cmdline(pid).as_deref(),
+    )
 }
 
 fn find_agent_process_pid(shell_pid: i32, agent: &str) -> Option<i32> {
@@ -1107,7 +1151,7 @@ fn find_agent_process_pid(shell_pid: i32, agent: &str) -> Option<i32> {
     None
 }
 
-fn process_start_unix_ms(pid: i32) -> Option<u64> {
+pub(crate) fn process_start_unix_ms(pid: i32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after_comm = stat.rsplit_once(") ")?.1;
     // `after_comm` begins at field 3 (state); process start ticks are field 22.
@@ -1130,12 +1174,67 @@ fn process_start_unix_ms(pid: i32) -> Option<u64> {
     )
 }
 
-fn binding_process_start(binding: &PaneTranscriptBinding) -> Option<u64> {
-    binding.process_started_at_unix_ms.or_else(|| {
-        let shell_pid = binding.shell_pid?;
-        let agent_pid = find_agent_process_pid(shell_pid, &binding.agent)?;
-        process_start_unix_ms(agent_pid)
-    })
+trait TranscriptProcessSource {
+    fn agent_pid(&self, shell_pid: i32, agent: &str) -> Option<i32>;
+    fn start(&self, pid: i32) -> Option<u64>;
+    fn cwd(&self, pid: i32) -> Option<PathBuf>;
+    fn codex_home(&self, pid: i32) -> Option<OsString>;
+}
+
+struct ProcTranscriptSource;
+
+impl TranscriptProcessSource for ProcTranscriptSource {
+    fn agent_pid(&self, shell_pid: i32, agent: &str) -> Option<i32> {
+        find_agent_process_pid(shell_pid, agent)
+    }
+    fn start(&self, pid: i32) -> Option<u64> {
+        process_start_unix_ms(pid)
+    }
+    fn cwd(&self, pid: i32) -> Option<PathBuf> {
+        fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+    fn codex_home(&self, pid: i32) -> Option<OsString> {
+        process_environment_value(pid, "CODEX_HOME")
+    }
+}
+
+#[derive(Default)]
+struct BindingProcessFacts {
+    pid: std::cell::OnceCell<Option<i32>>,
+    start: std::cell::OnceCell<Option<u64>>,
+    cwd: std::cell::OnceCell<Option<PathBuf>>,
+}
+
+impl BindingProcessFacts {
+    fn pid(
+        &self,
+        binding: &PaneTranscriptBinding,
+        source: &impl TranscriptProcessSource,
+    ) -> Option<i32> {
+        *self
+            .pid
+            .get_or_init(|| source.agent_pid(binding.shell_pid?, &binding.agent))
+    }
+    fn start(
+        &self,
+        binding: &PaneTranscriptBinding,
+        source: &impl TranscriptProcessSource,
+    ) -> Option<u64> {
+        *self.start.get_or_init(|| {
+            binding
+                .process_started_at_unix_ms
+                .or_else(|| source.start(self.pid(binding, source)?))
+        })
+    }
+    fn cwd(
+        &self,
+        binding: &PaneTranscriptBinding,
+        source: &impl TranscriptProcessSource,
+    ) -> Option<PathBuf> {
+        self.cwd
+            .get_or_init(|| source.cwd(self.pid(binding, source)?))
+            .clone()
+    }
 }
 
 /// The directory the agent itself is running in, in canonical form.
@@ -1146,14 +1245,14 @@ fn binding_process_start(binding: &PaneTranscriptBinding) -> Option<u64> {
 /// matches a session recorded under `~/code/llm-hq`. Prefer the live agent
 /// process cwd, then canonicalize the pane cwd; keep the raw value only when
 /// the path does not resolve on this host.
-fn binding_agent_cwd(binding: &PaneTranscriptBinding) -> Option<String> {
-    let live_agent_cwd = binding.shell_pid.and_then(|shell_pid| {
-        let agent_pid = find_agent_process_pid(shell_pid, &binding.agent)?;
-        fs::read_link(format!("/proc/{agent_pid}/cwd"))
-            .ok()?
-            .to_str()
-            .map(str::to_owned)
-    });
+fn binding_agent_cwd(
+    binding: &PaneTranscriptBinding,
+    facts: &BindingProcessFacts,
+    source: &impl TranscriptProcessSource,
+) -> Option<String> {
+    let live_agent_cwd = facts
+        .cwd(binding, source)
+        .and_then(|cwd| cwd.to_str().map(str::to_owned));
     live_agent_cwd.or_else(|| binding.cwd.as_deref().map(canonical_cwd))
 }
 
@@ -1201,17 +1300,18 @@ fn process_environment_value(pid: i32, name: &str) -> Option<OsString> {
     }
 }
 
-fn binding_codex_sessions_root(binding: &PaneTranscriptBinding) -> Option<PathBuf> {
+fn binding_codex_sessions_root(
+    binding: &PaneTranscriptBinding,
+    facts: &BindingProcessFacts,
+    source: &impl TranscriptProcessSource,
+) -> Option<PathBuf> {
     if binding.agent != "codex" {
         return None;
     }
-    let shell_pid = binding.shell_pid?;
-    let agent_pid = find_agent_process_pid(shell_pid, &binding.agent)?;
-    let mut codex_home = PathBuf::from(process_environment_value(agent_pid, "CODEX_HOME")?);
+    let agent_pid = facts.pid(binding, source)?;
+    let mut codex_home = PathBuf::from(source.codex_home(agent_pid)?);
     if codex_home.is_relative() {
-        codex_home = fs::read_link(format!("/proc/{agent_pid}/cwd"))
-            .ok()?
-            .join(codex_home);
+        codex_home = facts.cwd(binding, source)?.join(codex_home);
     }
     codex_sessions_root(Some(codex_home), None)
 }
@@ -1250,6 +1350,21 @@ impl ClaudeTranscriptAdapter {
 impl TranscriptAdapter for ClaudeTranscriptAdapter {
     fn agent_kind(&self) -> &'static str {
         "claude"
+    }
+
+    fn native_turn_evidence(
+        &self,
+        record: &Value,
+        fold_at_unix_ms: u64,
+    ) -> Option<NativeTurnEvidence> {
+        let marker = claude_turn_marker(record)?;
+        Some(NativeTurnEvidence {
+            marker,
+            id: (marker == TurnMarker::Started)
+                .then(|| bounded_native_id(record.get("uuid").and_then(Value::as_str)))
+                .flatten(),
+            observed_at_unix_ms: record_timestamp_unix_ms(record).unwrap_or(fold_at_unix_ms),
+        })
     }
 
     fn resolve_path(
@@ -1343,7 +1458,7 @@ impl TranscriptAdapter for ClaudeTranscriptAdapter {
             };
             let marker = claude_turn_marker(&value);
             fold_claude_child_agents(&value, state, now);
-            apply_native_turn_id(state, &value, marker, "claude", now);
+            apply_native_turn_id(state, self, &value, now);
             apply_turn_marker(state, &value, marker, now);
             if value.get("type").and_then(Value::as_str) != Some("assistant") {
                 continue;
@@ -1417,6 +1532,14 @@ impl TranscriptAdapter for ClaudeTranscriptAdapter {
             }
 
             let joined = text_parts.concat();
+            // Sidechains and tool steps never supply the parent pane's final reply.
+            if value.get("isSidechain").and_then(Value::as_bool) != Some(true) {
+                state.completion_reply = if marker == Some(TurnMarker::Completed) {
+                    bounded_completion_reply(&joined)
+                } else {
+                    None
+                };
+            }
             if !joined.is_empty() {
                 state.last_message = Some(joined);
             }
@@ -1551,6 +1674,18 @@ impl TranscriptAdapter for CodexTranscriptAdapter {
         "codex"
     }
 
+    fn native_turn_evidence(
+        &self,
+        record: &Value,
+        fold_at_unix_ms: u64,
+    ) -> Option<NativeTurnEvidence> {
+        Some(NativeTurnEvidence {
+            marker: codex_turn_marker(record)?,
+            id: bounded_native_id(record.pointer("/payload/turn_id").and_then(Value::as_str)),
+            observed_at_unix_ms: record_timestamp_unix_ms(record).unwrap_or(fold_at_unix_ms),
+        })
+    }
+
     fn resolve_path(
         &self,
         session_id: Option<&str>,
@@ -1579,8 +1714,15 @@ impl TranscriptAdapter for CodexTranscriptAdapter {
             };
             let marker = codex_turn_marker(&value);
             fold_codex_child_agents(&value, state, now);
-            apply_native_turn_id(state, &value, marker, "codex", now);
+            apply_native_turn_id(state, self, &value, now);
             apply_turn_marker(state, &value, marker, now);
+            if value.get("type").and_then(Value::as_str) == Some("event_msg") {
+                if let Some("turn_aborted" | "shutdown_complete") =
+                    value.pointer("/payload/type").and_then(Value::as_str)
+                {
+                    state.completion_reply = None;
+                }
+            }
             if value.get("type").and_then(Value::as_str) != Some("response_item") {
                 continue;
             }
@@ -1603,6 +1745,14 @@ impl TranscriptAdapter for CodexTranscriptAdapter {
                         })
                         .filter_map(|block| block.get("text").and_then(Value::as_str))
                         .collect::<String>();
+                    state.completion_reply =
+                        if value.pointer("/payload/channel").and_then(Value::as_str)
+                            == Some("final")
+                        {
+                            bounded_completion_reply(&text)
+                        } else {
+                            None
+                        };
                     if !text.is_empty() {
                         state.last_message = Some(text);
                     }
@@ -1714,6 +1864,14 @@ impl TranscriptAdapter for PiTranscriptAdapter {
                 .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
                 .filter_map(|block| block.get("text").and_then(Value::as_str))
                 .collect::<String>();
+            state.completion_reply = if matches!(
+                value.pointer("/message/stopReason").and_then(Value::as_str),
+                Some("stop" | "endTurn" | "maxTokens")
+            ) {
+                bounded_completion_reply(&text)
+            } else {
+                None
+            };
             if !text.is_empty() {
                 state.last_message = Some(text);
             }
@@ -1917,17 +2075,17 @@ impl TranscriptTracker {
     /// a pane only appears in `ticks` when its folded state actually moved, so
     /// idle ticks are cheap.
     pub(crate) fn sync_and_poll(&self, bindings: &[PaneTranscriptBinding]) -> TranscriptPollResult {
-        let binding_process_starts: HashMap<PaneTranscriptKey, Option<u64>> = bindings
+        self.sync_and_poll_with_source(bindings, &ProcTranscriptSource)
+    }
+
+    fn sync_and_poll_with_source(
+        &self,
+        bindings: &[PaneTranscriptBinding],
+        source: &impl TranscriptProcessSource,
+    ) -> TranscriptPollResult {
+        let facts: HashMap<PaneTranscriptKey, BindingProcessFacts> = bindings
             .iter()
-            .map(|binding| (binding.key, binding_process_start(binding)))
-            .collect();
-        let binding_cwds: HashMap<PaneTranscriptKey, Option<String>> = bindings
-            .iter()
-            .map(|binding| (binding.key, binding_agent_cwd(binding)))
-            .collect();
-        let binding_provider_roots: HashMap<PaneTranscriptKey, Option<PathBuf>> = bindings
-            .iter()
-            .map(|binding| (binding.key, binding_codex_sessions_root(binding)))
+            .map(|binding| (binding.key, BindingProcessFacts::default()))
             .collect();
         let mut inner = self.inner.lock().expect("transcript tracker lock poisoned");
         let mut ticks = Vec::new();
@@ -1949,7 +2107,7 @@ impl TranscriptTracker {
                             .is_none_or(|session_id| tail.session_id == *session_id)
                         && (binding.session_id.is_some()
                             || tail.process_started_at_unix_ms
-                                == binding_process_starts.get(&key).copied().flatten())
+                                == facts[&key].start(binding, source))
                 })
             });
             if !keep {
@@ -1978,15 +2136,15 @@ impl TranscriptTracker {
             let tail = match inner.entry(binding.key) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
+                    let facts = &facts[&binding.key];
+                    let cwd = binding_agent_cwd(binding, facts, source);
+                    let process_start = facts.start(binding, source);
+                    let provider_root = binding_codex_sessions_root(binding, facts, source);
                     let Some(resolved) = adapter.resolve_path(
                         binding.session_id.as_deref(),
-                        binding_cwds
-                            .get(&binding.key)
-                            .and_then(|cwd| cwd.as_deref()),
-                        binding_process_starts.get(&binding.key).copied().flatten(),
-                        binding_provider_roots
-                            .get(&binding.key)
-                            .and_then(|root| root.as_deref()),
+                        cwd.as_deref(),
+                        process_start,
+                        provider_root.as_deref(),
                     ) else {
                         // Unresolvable session: insert nothing, degrade silently.
                         continue;
@@ -2002,10 +2160,7 @@ impl TranscriptTracker {
                     entry.insert(PaneTail {
                         agent: binding.agent.clone(),
                         session_id: resolved.session_id.clone(),
-                        process_started_at_unix_ms: binding_process_starts
-                            .get(&binding.key)
-                            .copied()
-                            .flatten(),
+                        process_started_at_unix_ms: process_start,
                         source_path: resolved.path.clone(),
                         tailer: TranscriptTailer::new(resolved.path),
                         state: TranscriptState {
@@ -2031,6 +2186,13 @@ impl TranscriptTracker {
                 continue;
             }
             let snapshot = tail.state.clone();
+            let generation = facts[&binding.key]
+                .pid(binding, source)
+                .zip(facts[&binding.key].start(binding, source));
+            if tail.state.process_generation != generation {
+                tail.state.completion_reply = None;
+                tail.state.process_generation = generation;
+            }
             let delta = adapter.ingest_lines(&lines, &mut tail.state);
             let mut work_events = Vec::with_capacity(delta.items.len());
             for item in delta.items {
@@ -2121,6 +2283,198 @@ mod tests {
     use crate::agents::TurnPhase;
     use std::fs;
     use std::io::Write;
+
+    #[derive(Default)]
+    struct CountingProcessSource {
+        reads: std::cell::Cell<[usize; 4]>,
+        start: std::cell::Cell<u64>,
+        cwd: Option<PathBuf>,
+    }
+    impl CountingProcessSource {
+        fn read(&self, index: usize) {
+            let mut reads = self.reads.get();
+            reads[index] += 1;
+            self.reads.set(reads);
+        }
+    }
+    impl TranscriptProcessSource for CountingProcessSource {
+        fn agent_pid(&self, shell_pid: i32, agent: &str) -> Option<i32> {
+            self.read(0);
+            (shell_pid == 42 && agent == "codex").then_some(43)
+        }
+        fn start(&self, pid: i32) -> Option<u64> {
+            assert_eq!(pid, 43);
+            self.read(1);
+            Some(self.start.get())
+        }
+        fn cwd(&self, pid: i32) -> Option<PathBuf> {
+            assert_eq!(pid, 43);
+            self.read(2);
+            Some(self.cwd.clone().unwrap_or_else(|| "/work".into()))
+        }
+        fn codex_home(&self, pid: i32) -> Option<OsString> {
+            assert_eq!(pid, 43);
+            self.read(3);
+            Some("relative-home".into())
+        }
+    }
+    struct CountingAdapter(PathBuf);
+    struct NativePathAdapter {
+        transcript: PathBuf,
+        expected_root: PathBuf,
+    }
+    impl TranscriptAdapter for NativePathAdapter {
+        fn agent_kind(&self) -> &'static str {
+            "codex"
+        }
+        fn resolve_path(
+            &self,
+            session: Option<&str>,
+            cwd: Option<&str>,
+            start: Option<u64>,
+            root: Option<&Path>,
+        ) -> Option<ResolvedTranscript> {
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(session, Some("session"));
+            assert!(cwd.is_none());
+            assert_eq!(start, Some(0));
+            assert_eq!(
+                root.expect("native root must survive")
+                    .as_os_str()
+                    .as_bytes(),
+                self.expected_root.as_os_str().as_bytes()
+            );
+            Some(ResolvedTranscript {
+                path: self.transcript.clone(),
+                session_id: "session".into(),
+            })
+        }
+        fn ingest_lines(&self, _: &[String], _: &mut TranscriptState) -> TranscriptDelta {
+            TranscriptDelta::default()
+        }
+    }
+
+    #[test]
+    fn within_poll_relative_codex_home_preserves_non_utf8_cwd_bytes() {
+        let root = unique_temp_dir("native-cwd-bytes");
+        fs::create_dir_all(&root).unwrap();
+        let transcript = root.join("session.jsonl");
+        fs::write(&transcript, "").unwrap();
+        let cwd = PathBuf::from(OsString::from_vec(b"/work/non-utf8-\xff".to_vec()));
+        let expected_root = cwd.join("relative-home/sessions");
+        let tracker = TranscriptTracker::with_adapters(vec![Box::new(NativePathAdapter {
+            transcript,
+            expected_root,
+        })]);
+        let source = CountingProcessSource {
+            cwd: Some(cwd),
+            ..Default::default()
+        };
+        let binding = PaneTranscriptBinding {
+            key: (1, 1),
+            agent: "codex".into(),
+            session_id: Some("session".into()),
+            cwd: None,
+            shell_pid: Some(42),
+            process_started_at_unix_ms: None,
+        };
+        assert_eq!(
+            tracker
+                .sync_and_poll_with_source(std::slice::from_ref(&binding), &source)
+                .ticks
+                .len(),
+            1
+        );
+        assert_eq!(source.reads.get(), [1, 1, 1, 1]);
+        tracker.sync_and_poll_with_source(std::slice::from_ref(&binding), &source);
+        assert_eq!(source.reads.get(), [1, 1, 1, 1]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    impl TranscriptAdapter for CountingAdapter {
+        fn agent_kind(&self) -> &'static str {
+            "codex"
+        }
+        fn resolve_path(
+            &self,
+            session: Option<&str>,
+            cwd: Option<&str>,
+            start: Option<u64>,
+            root: Option<&Path>,
+        ) -> Option<ResolvedTranscript> {
+            if cwd != Some("/work")
+                || start.is_none()
+                || root != Some(Path::new("/work/relative-home/sessions"))
+                || session.is_some_and(|id| id != "session")
+            {
+                return None;
+            }
+            Some(ResolvedTranscript {
+                path: self.0.clone(),
+                session_id: "session".into(),
+            })
+        }
+        fn ingest_lines(&self, _: &[String], _: &mut TranscriptState) -> TranscriptDelta {
+            TranscriptDelta::default()
+        }
+    }
+    #[test]
+    fn within_poll_procfs_reuse_defers_resolution_and_preserves_invalidation() {
+        let root = unique_temp_dir("procfs-counts");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("session.jsonl");
+        fs::write(&path, "").unwrap();
+        let tracker = TranscriptTracker::with_adapters(vec![Box::new(CountingAdapter(path))]);
+        let source = CountingProcessSource::default();
+        let mut binding = PaneTranscriptBinding {
+            key: (1, 1),
+            agent: "codex".into(),
+            session_id: None,
+            cwd: None,
+            shell_pid: Some(42),
+            process_started_at_unix_ms: None,
+        };
+        assert_eq!(
+            tracker
+                .sync_and_poll_with_source(std::slice::from_ref(&binding), &source)
+                .ticks
+                .len(),
+            1
+        );
+        assert_eq!(source.reads.get(), [1, 1, 1, 1]);
+        tracker.sync_and_poll_with_source(std::slice::from_ref(&binding), &source);
+        assert_eq!(source.reads.get(), [2, 2, 1, 1]);
+        binding.session_id = Some("session".into());
+        tracker.sync_and_poll_with_source(std::slice::from_ref(&binding), &source);
+        assert_eq!(source.reads.get(), [2, 2, 1, 1]);
+        binding.session_id = None;
+        source.start.set(1);
+        assert_eq!(
+            tracker
+                .sync_and_poll_with_source(std::slice::from_ref(&binding), &source)
+                .removed,
+            vec![(1, 1)]
+        );
+        assert_eq!(source.reads.get(), [3, 3, 2, 2]);
+        binding.session_id = Some("wrong-session".into());
+        let result = tracker.sync_and_poll_with_source(std::slice::from_ref(&binding), &source);
+        assert_eq!(result.removed, vec![(1, 1)]);
+        assert!(result.ticks.is_empty());
+        binding.session_id = None;
+        binding.shell_pid = Some(99);
+        assert!(tracker
+            .sync_and_poll_with_source(std::slice::from_ref(&binding), &source)
+            .ticks
+            .is_empty());
+        binding.agent = "claude".into();
+        let before = source.reads.get();
+        assert!(tracker
+            .sync_and_poll_with_source(std::slice::from_ref(&binding), &source)
+            .ticks
+            .is_empty());
+        assert_eq!(source.reads.get(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -3218,6 +3572,77 @@ mod tests {
         parse_rfc3339_unix_ms(timestamp).expect("fixture timestamp should parse")
     }
 
+    #[test]
+    fn completion_reply_excludes_old_turns_tool_steps_and_sidechains() {
+        let adapter = ClaudeTranscriptAdapter::default();
+        let mut state = fold(
+            &adapter,
+            &[
+                serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"final"}]}}),
+            ],
+        );
+        assert_eq!(state.completion_reply.as_deref(), Some("final"));
+        adapter.ingest_lines(&[serde_json::json!({"type":"assistant","isSidechain":true,"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"child"}]}}).to_string()], &mut state);
+        assert_eq!(state.completion_reply.as_deref(), Some("final"));
+        adapter.ingest_lines(
+            &[
+                serde_json::json!({"type":"user","message":{"role":"user","content":"next"}})
+                    .to_string(),
+            ],
+            &mut state,
+        );
+        assert!(state.completion_reply.is_none());
+        assert!(
+            state.last_message.is_some(),
+            "generic cache behavior remains available"
+        );
+        adapter.ingest_lines(&[serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":"preamble"},{"type":"tool_use","name":"Read"}]}}).to_string()], &mut state);
+        assert!(state.completion_reply.is_none());
+        adapter.ingest_lines(&[serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[]}}).to_string()], &mut state);
+        assert!(
+            state.completion_reply.is_none(),
+            "empty final does not reuse a tool preamble"
+        );
+    }
+
+    #[test]
+    fn completion_reply_requires_codex_final_channel_and_successful_completion() {
+        let adapter = CodexTranscriptAdapter::default();
+        let response = |channel: &str, text: &str| serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","channel":channel,"content":[{"type":"output_text","text":text}]}});
+        let mut state = fold(&adapter, &[response("commentary", "preamble")]);
+        assert!(state.completion_reply.is_none());
+        adapter.ingest_lines(&[response("final", "🙂").to_string()], &mut state);
+        assert_eq!(state.completion_reply.as_deref(), Some("🙂"));
+        adapter.ingest_lines(
+            &[
+                serde_json::json!({"type":"event_msg","payload":{"type":"task_complete"}})
+                    .to_string(),
+            ],
+            &mut state,
+        );
+        assert_eq!(state.completion_reply.as_deref(), Some("🙂"));
+        adapter.ingest_lines(
+            &[
+                serde_json::json!({"type":"event_msg","payload":{"type":"user_message"}})
+                    .to_string(),
+            ],
+            &mut state,
+        );
+        assert!(state.completion_reply.is_none());
+        adapter.ingest_lines(
+            &[
+                response("final", "cancelled reply").to_string(),
+                serde_json::json!({"type":"event_msg","payload":{"type":"turn_aborted"}})
+                    .to_string(),
+            ],
+            &mut state,
+        );
+        assert!(state.completion_reply.is_none());
+        let long = super::bounded_completion_reply(&"🙂".repeat(4_000)).unwrap();
+        assert_eq!(long.chars().count(), 2_000);
+        assert!(long.ends_with("[shortened]"));
+    }
+
     fn fold(adapter: &dyn TranscriptAdapter, lines: &[serde_json::Value]) -> TranscriptState {
         let mut state = TranscriptState::default();
         let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
@@ -3434,7 +3859,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)] // The test owns the Child and always kills then waits below.
     fn live_codex_process_home_projects_current_turn_as_working() {
         let root = unique_temp_dir("codex-process-home");
         let project = root.join("project");
@@ -3444,12 +3868,15 @@ mod tests {
         fs::create_dir_all(&sessions).unwrap();
         let executable = root.join("codex");
         std::os::unix::fs::symlink("/bin/sleep", &executable).unwrap();
-        let mut child = std::process::Command::new(&executable)
+        let mut command = crate::child_process::command(&executable);
+        command
             .arg("30")
             .current_dir(&project)
-            .env("CODEX_HOME", &custom_home)
-            .spawn()
-            .expect("inert Codex fixture should start");
+            .env("CODEX_HOME", &custom_home);
+        // The test owns the Child and always kills then waits below.
+        #[allow(clippy::disallowed_methods)]
+        let spawned = command.spawn();
+        let mut child = spawned.expect("inert Codex fixture should start");
 
         let observed_at = now_unix_ms();
         let meta = serde_json::json!({"type":"session_meta","payload":{
@@ -3473,7 +3900,11 @@ mod tests {
 
         let expected_root = custom_home.join("sessions");
         let detected_root = (0..100).find_map(|_| {
-            let result = binding_codex_sessions_root(&binding);
+            let result = binding_codex_sessions_root(
+                &binding,
+                &BindingProcessFacts::default(),
+                &ProcTranscriptSource,
+            );
             if result.is_none() {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -3619,6 +4050,109 @@ mod tests {
             "message": {"role": "user", "content": "hello"}
         });
         assert_eq!(fold(&adapter, &[prompt]).native_turn_id, None);
+    }
+
+    #[test]
+    fn supporting_adapter_native_evidence_reaches_socket_without_provider_list() {
+        struct SupportingAdapter;
+        impl TranscriptAdapter for SupportingAdapter {
+            fn agent_kind(&self) -> &'static str {
+                "test-native"
+            }
+            fn resolve_path(
+                &self,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<u64>,
+                _: Option<&Path>,
+            ) -> Option<ResolvedTranscript> {
+                None
+            }
+            fn native_turn_evidence(
+                &self,
+                record: &Value,
+                fold_at_unix_ms: u64,
+            ) -> Option<NativeTurnEvidence> {
+                let marker = match record.get("marker")?.as_str()? {
+                    "start" => TurnMarker::Started,
+                    "complete" => TurnMarker::Completed,
+                    _ => return None,
+                };
+                Some(NativeTurnEvidence {
+                    marker,
+                    id: record.get("id").and_then(Value::as_str).map(str::to_owned),
+                    observed_at_unix_ms: record
+                        .get("time")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(fold_at_unix_ms),
+                })
+            }
+            fn ingest_lines(
+                &self,
+                lines: &[String],
+                state: &mut TranscriptState,
+            ) -> TranscriptDelta {
+                for line in lines {
+                    let value: Value = serde_json::from_str(line).unwrap();
+                    apply_native_turn_id(state, self, &value, 1_001);
+                    if let Some(evidence) = self.native_turn_evidence(&value, 1_001) {
+                        state.turn =
+                            PaneTurn::new(evidence.marker.phase(), evidence.observed_at_unix_ms);
+                    }
+                }
+                TranscriptDelta::default()
+            }
+        }
+        let tracker = TranscriptTracker::with_adapters(vec![Box::new(SupportingAdapter)]);
+        let adapter = tracker.adapters[0].as_ref();
+        let mut state = fold(
+            adapter,
+            &[serde_json::json!({"marker":"start", "id":"real-test-turn", "time":1001})],
+        );
+        crate::socket::tests::assert_adapter_native_turn_correlation(
+            state.native_turn_id.as_ref(),
+            Some("real-test-turn"),
+        );
+        let stale = fold(
+            adapter,
+            &[serde_json::json!({"marker":"start", "id":"stale", "time":999})],
+        );
+        crate::socket::tests::assert_adapter_native_turn_correlation(
+            stale.native_turn_id.as_ref(),
+            None,
+        );
+        let no_marker = fold(
+            adapter,
+            &[serde_json::json!({"id":"not-evidence", "time":1001})],
+        );
+        crate::socket::tests::assert_adapter_native_turn_correlation(
+            no_marker.native_turn_id.as_ref(),
+            None,
+        );
+        adapter.ingest_lines(
+            &[
+                serde_json::json!({"marker":"complete"}).to_string(),
+                serde_json::json!({"marker":"start", "id":"bad\nidentity"}).to_string(),
+            ],
+            &mut state,
+        );
+        assert_eq!(state.native_turn_id, None);
+        crate::socket::tests::assert_adapter_native_turn_correlation(
+            state.native_turn_id.as_ref(),
+            None,
+        );
+        let unsupported = PiTranscriptAdapter::with_sessions_root(PathBuf::from("/nonexistent"));
+        let mut unsupported_state = TranscriptState::default();
+        apply_native_turn_id(
+            &mut unsupported_state,
+            &unsupported,
+            &serde_json::json!({"marker":"start", "id":"pretend-native", "uuid":"pretend-native", "time":1001}),
+            1_001,
+        );
+        crate::socket::tests::assert_adapter_native_turn_correlation(
+            unsupported_state.native_turn_id.as_ref(),
+            None,
+        );
     }
 
     #[test]

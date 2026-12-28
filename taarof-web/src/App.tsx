@@ -7,6 +7,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import {
@@ -17,12 +18,10 @@ import {
   fetchRuntimeIdentity,
   fetchState,
 } from "./api";
-import {
-  bootstrapTokenFromUrl,
-  clearStoredToken,
-  getStoredToken,
-  storeToken,
-} from "./auth";
+import { resolveInitialAuth, signOut, submitToken, type AuthStateTarget } from "./authSession";
+import { loadMonitorSnapshot, runtimeIdentityNamespace, type MonitorSnapshot } from "./monitorIdentity";
+import { MonitorPersistence, monitorViewIdentity } from "./monitorPersistence";
+import { optionalLocalStorage } from "./browserStorage";
 import { AgentsView } from "./components/AgentsView";
 import { selectPane, selectStage, selectTab, viewModeFromHash } from "./components/PaneStage.helpers";
 import { Sidebar } from "./components/Sidebar";
@@ -156,11 +155,14 @@ function eventStatusLabel(status: EventConnectionStatus) {
 }
 
 export function App() {
-  const [token, setToken] = useState<string | null>(() => {
-    return bootstrapTokenFromUrl() ?? getStoredToken();
-  });
+  const [initialAuth] = useState(() => resolveInitialAuth());
+  const [token, setToken] = useState<string | null>(initialAuth?.token ?? null);
+  const [isTokenPersisted, setIsTokenPersisted] = useState(initialAuth?.persisted ?? true);
   const [tokenError, setTokenError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<TaarofStateSnapshot | null>(null);
+  const [monitorPersistence] = useState(() => new MonitorPersistence(optionalLocalStorage()));
+  const monitorState = useSyncExternalStore(monitorPersistence.subscribe, monitorPersistence.getSnapshot);
+  useEffect(() => () => monitorPersistence.reset(), [monitorPersistence]);
   const [agentSessions, setAgentSessions] = useState<AgentSessionsSnapshot | null>(null);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<number | null>(null);
   const [selectedTabId, setSelectedTabId] = useState<number | null>(null);
@@ -184,6 +186,18 @@ export function App() {
   const stateRefreshRef = useRef<DatasetRefreshScheduler | null>(null);
   const agentSessionsRefreshRef = useRef<DatasetRefreshScheduler | null>(null);
   const eventRecoveryRef = useRef<EventRecoveryController | null>(null);
+  const monitorRequestGenerationRef = useRef(0);
+
+  function publishMonitorSnapshot(next: MonitorSnapshot | null) {
+    if (next) monitorPersistence.verify(next);
+    else monitorPersistence.suspend();
+  }
+
+  function checkMonitorIdentity(namespace: string | null) {
+    monitorPersistence.observeIdentity(namespace);
+  }
+
+  const monitorIdentity = monitorViewIdentity(monitorState, snapshot);
 
   const selectedStage = selectStage(snapshot, {
     workspaceId: selectedWorkspaceId,
@@ -195,6 +209,7 @@ export function App() {
   const agentJobs = snapshot?.agent_jobs ?? [];
 
   function advanceRefreshGeneration() {
+    monitorRequestGenerationRef.current += 1;
     refreshGenerationRef.current += 1;
     stateRefreshRef.current?.dispose();
     agentSessionsRefreshRef.current?.dispose();
@@ -203,24 +218,35 @@ export function App() {
     return refreshGenerationRef.current;
   }
 
+  const authTarget: AuthStateTarget = {
+    stopConnections() {
+      monitorPersistence.stopConnections(() => {
+        eventRecoveryRef.current?.stop();
+        eventRecoveryRef.current = null;
+        advanceRefreshGeneration();
+      });
+    },
+    setToken,
+    setTokenPersisted: setIsTokenPersisted,
+    setTokenError,
+    clearAuthenticatedState() {
+      monitorPersistence.reset();
+      setSnapshot(null);
+      setAgentSessions(null);
+      setIsLoading(false);
+      setAreAgentSessionsLoading(false);
+      setLoadError(null);
+      setAgentSessionsError(null);
+      setSelectedWorkspaceId(null);
+      setSelectedTabId(null);
+      setSelectedPaneId(null);
+      setIsNavOpen(false);
+      setViewMode("panes");
+    },
+  };
+
   function handleUnauthorized(message: string) {
-    eventRecoveryRef.current?.stop();
-    eventRecoveryRef.current = null;
-    advanceRefreshGeneration();
-    clearStoredToken();
-    setSnapshot(null);
-    setAgentSessions(null);
-    setToken(null);
-    setTokenError(message);
-    setIsLoading(false);
-    setAreAgentSessionsLoading(false);
-    setLoadError(null);
-    setAgentSessionsError(null);
-    setSelectedWorkspaceId(null);
-    setSelectedTabId(null);
-    setSelectedPaneId(null);
-    setIsNavOpen(false);
-    setViewMode("panes");
+    signOut(authTarget, message);
   }
 
   useEffect(() => {
@@ -257,19 +283,31 @@ export function App() {
       const installedGeneration = generation;
       const isCurrent = () =>
         !disposed && refreshGenerationRef.current === installedGeneration;
-      const stateRefresh = new DatasetRefreshScheduler((signal) =>
-        runGuardedRefresh({
+      const stateRefresh = new DatasetRefreshScheduler((signal) => {
+        const requestGeneration = ++monitorRequestGenerationRef.current;
+        const isCurrentRequest = () => isCurrent() &&
+          monitorRequestGenerationRef.current === requestGeneration;
+        return runGuardedRefresh({
           signal,
-          isCurrent,
-          load: () => fetchState(token, signal),
+          isCurrent: isCurrentRequest,
+          load: () => loadMonitorSnapshot({
+            signal,
+            isCurrent: isCurrentRequest,
+            fetchIdentity: () => fetchRuntimeIdentity(token, signal),
+            fetchSnapshot: () => fetchState(token, signal),
+            isUnauthorized: (error) => error instanceof ApiUnauthorizedError,
+            onIdentity: checkMonitorIdentity,
+          }),
           enqueueWrite: (write) => startTransition(write),
           onLoading: setIsLoading,
           onSuccess: (nextSnapshot) => {
-            setSnapshot(nextSnapshot);
+            setSnapshot(nextSnapshot.snapshot);
+            publishMonitorSnapshot(nextSnapshot);
             setPaneRefreshGeneration((current) => current + 1);
             eventRecoveryRef.current?.markSnapshotVerified();
           },
           onError: (error) => {
+            if (error !== null) publishMonitorSnapshot(null);
             setLoadError(
               error === null
                 ? null
@@ -284,8 +322,8 @@ export function App() {
           onUnauthorized: () => {
             handleUnauthorized("The taarof token was rejected. Paste a current token.");
           },
-        }),
-      );
+        });
+      });
       const agentSessionsRefresh = new DatasetRefreshScheduler((signal) =>
         runGuardedRefresh({
           signal,
@@ -321,11 +359,14 @@ export function App() {
     schedulers.agentSessionsRefresh.invalidate({ immediate: true });
 
     const recoverSnapshot = async (signal: AbortSignal) => {
+      const requestGeneration = ++monitorRequestGenerationRef.current;
       const recoveryGeneration = generation;
       const ownsGeneration = () =>
         !disposed && refreshGenerationRef.current === recoveryGeneration;
+      const ownsRequest = () => ownsGeneration() &&
+        monitorRequestGenerationRef.current === requestGeneration;
       const isCurrent = () =>
-        ownsGeneration() && !signal.aborted;
+        ownsRequest() && !signal.aborted;
       if (!isCurrent()) throw signal.reason ?? new DOMException("Recovery replaced.", "AbortError");
       setIsLoading(true);
       setAreAgentSessionsLoading(true);
@@ -333,7 +374,14 @@ export function App() {
       setAgentSessionsError(null);
       try {
         const [stateResult, sessionsResult] = await Promise.allSettled([
-          fetchState(token, signal),
+          loadMonitorSnapshot({
+            signal,
+            isCurrent,
+            fetchIdentity: () => fetchRuntimeIdentity(token, signal),
+            fetchSnapshot: () => fetchState(token, signal),
+            isUnauthorized: (error) => error instanceof ApiUnauthorizedError,
+            onIdentity: checkMonitorIdentity,
+          }),
           fetchAgentSessions(token, signal),
         ]);
         if (!isCurrent()) {
@@ -362,12 +410,16 @@ export function App() {
         }
         startTransition(() => {
           if (!isCurrent()) return;
-          setSnapshot(stateResult.value);
+          setSnapshot(stateResult.value.snapshot);
+          publishMonitorSnapshot(stateResult.value);
           setAgentSessions(sessionsResult.value);
           setPaneRefreshGeneration((current) => current + 1);
         });
+      } catch (error) {
+        if (ownsRequest()) publishMonitorSnapshot(null);
+        throw error;
       } finally {
-        if (ownsGeneration()) {
+        if (ownsRequest()) {
           setIsLoading(false);
           setAreAgentSessionsLoading(false);
         }
@@ -385,8 +437,17 @@ export function App() {
           close: () => socket.close(),
         };
       },
-      fetchRuntimeIdentity: async (signal) =>
-        (await fetchRuntimeIdentity(token, signal)).runtime_id,
+      fetchRuntimeIdentity: async (signal) => {
+        try {
+          const identity = await fetchRuntimeIdentity(token, signal);
+          signal.throwIfAborted();
+          if (!disposed) checkMonitorIdentity(runtimeIdentityNamespace(identity));
+          return identity.runtime_id;
+        } catch (error) {
+          if (!disposed && !signal.aborted) publishMonitorSnapshot(null);
+          throw error;
+        }
+      },
       fetchEvents: (cursor, signal) => fetchEvents(token, cursor, signal),
       recoverSnapshot,
       onEvent: (data, source) => {
@@ -410,7 +471,10 @@ export function App() {
         handleUnauthorized("The taarof token was rejected. Paste a current token.");
       },
       onStatus: (status) => {
-        if (!disposed) setEventStatus(status);
+        if (!disposed) {
+          monitorPersistence.observeConnection(status.connection);
+          setEventStatus(status);
+        }
       },
       isUnauthorized: (error) => error instanceof ApiUnauthorizedError,
     });
@@ -478,35 +542,11 @@ export function App() {
   ]);
 
   function handleTokenSubmit(nextToken: string) {
-    if (!nextToken) {
-      setTokenError("A bearer token is required.");
-      return;
-    }
-
-    storeToken(nextToken);
-    eventRecoveryRef.current?.stop();
-    eventRecoveryRef.current = null;
-    advanceRefreshGeneration();
-    setToken(nextToken);
-    setTokenError(null);
+    submitToken(authTarget, nextToken);
   }
 
   function handleResetToken() {
-    eventRecoveryRef.current?.stop();
-    eventRecoveryRef.current = null;
-    advanceRefreshGeneration();
-    clearStoredToken();
-    setSnapshot(null);
-    setToken(null);
-    setTokenError(null);
-    setAgentSessions(null);
-    setLoadError(null);
-    setAgentSessionsError(null);
-    setSelectedWorkspaceId(null);
-    setSelectedTabId(null);
-    setSelectedPaneId(null);
-    setIsNavOpen(false);
-    setViewMode("panes");
+    signOut(authTarget, null);
   }
 
   function handleSelectWorkspace(workspaceId: number) {
@@ -713,7 +753,16 @@ export function App() {
             >
               {eventStatusLabel(eventStatus)}
             </span>
-            <span className="main-shell__token-state">token cached</span>
+            <span
+              className="main-shell__token-state"
+              title={
+                isTokenPersisted
+                  ? undefined
+                  : "Browser storage is unavailable; re-enter the token after reloading."
+              }
+            >
+              {isTokenPersisted ? "token cached" : "token not saved"}
+            </span>
             <button onClick={handleRefresh} type="button">
               Refresh
             </button>
@@ -774,6 +823,11 @@ export function App() {
           >
             <Suspense fallback={<MonitorViewLoadingFallback />}>
               <LazyMonitorView
+                key={monitorIdentity.key}
+                runtimeId={monitorIdentity.runtimeId}
+                namespace={monitorIdentity.namespace}
+                persistence={monitorPersistence}
+                persistenceState={monitorState}
                 isLoading={isLoading}
                 onSelectLiveTarget={handleSelectLiveTarget}
                 snapshot={snapshot}

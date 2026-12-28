@@ -3,20 +3,11 @@ use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
 
 use crate::sidebar;
 use crate::task_launch::{TaskLaunchError, TaskLaunchExecutor, TaskLaunchPlan, TaskLaunchRequest};
 use crate::templates::{SavedWorkspaceTemplate, TemplateKind, TemplateRecord};
 use crate::{AppState, RuntimeHandle};
-
-// Poll interval for the in-memory task discovery cache used while the palette
-// is open. The background worker runs mise/SSH on a separate thread; this timer
-// only reads from the in-memory cache and repaints the list when results land.
-// 500 ms is a reasonable tradeoff: the palette shows a "discovering…" entry
-// immediately, and the list refreshes at most 2× per second without spinning
-// the GTK main loop unnecessarily.
-const TASK_DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// A single entry in the command palette.
 struct PaletteEntry {
@@ -454,7 +445,7 @@ pub struct CommandPalette {
     /// Payload snapshot for the "send to pane" picker, captured when the picker
     /// opens so the delivery is independent of later selection/clipboard changes.
     send_source: Rc<RefCell<Option<SendPayloadSource>>>,
-    discovery_poll_source: Rc<RefCell<Option<glib::SourceId>>>,
+    discovery_subscription: Rc<RefCell<Option<crate::mise::TaskDiscoverySubscription>>>,
     worktree_listing: Rc<RefCell<Option<WorktreeListing>>>,
     worktree_listing_error: Rc<RefCell<Option<(PathBuf, String)>>>,
     worktree_listing_in_flight: Rc<Cell<bool>>,
@@ -476,7 +467,7 @@ impl Clone for CommandPalette {
             list: self.list.clone(),
             mode: self.mode.clone(),
             send_source: self.send_source.clone(),
-            discovery_poll_source: self.discovery_poll_source.clone(),
+            discovery_subscription: self.discovery_subscription.clone(),
             worktree_listing: self.worktree_listing.clone(),
             worktree_listing_error: self.worktree_listing_error.clone(),
             worktree_listing_in_flight: self.worktree_listing_in_flight.clone(),
@@ -485,6 +476,40 @@ impl Clone for CommandPalette {
             activate_handler: RefCell::new(None),
             row_activated_handler: RefCell::new(None),
             key_controller: RefCell::new(None),
+        }
+    }
+}
+
+impl CommandPalette {
+    /// A pending callback may not retain widgets: their signal handlers can
+    /// retain the original palette's subscription slot and create a cycle.
+    fn weak_discovery_view(&self) -> impl Fn() -> Option<Self> {
+        let container = self.container.downgrade();
+        let entry = self.entry.downgrade();
+        let list = self.list.downgrade();
+        let mode = Rc::downgrade(&self.mode);
+        let send_source = Rc::downgrade(&self.send_source);
+        let worktree_listing = Rc::downgrade(&self.worktree_listing);
+        let worktree_listing_error = Rc::downgrade(&self.worktree_listing_error);
+        let worktree_listing_in_flight = Rc::downgrade(&self.worktree_listing_in_flight);
+        let worktree_listing_generation = Rc::downgrade(&self.worktree_listing_generation);
+        move || {
+            Some(Self {
+                container: container.upgrade()?,
+                entry: entry.upgrade()?,
+                list: list.upgrade()?,
+                mode: mode.upgrade()?,
+                send_source: send_source.upgrade()?,
+                discovery_subscription: Rc::new(RefCell::new(None)),
+                worktree_listing: worktree_listing.upgrade()?,
+                worktree_listing_error: worktree_listing_error.upgrade()?,
+                worktree_listing_in_flight: worktree_listing_in_flight.upgrade()?,
+                worktree_listing_generation: worktree_listing_generation.upgrade()?,
+                search_changed_handler: RefCell::new(None),
+                activate_handler: RefCell::new(None),
+                row_activated_handler: RefCell::new(None),
+                key_controller: RefCell::new(None),
+            })
         }
     }
 }
@@ -518,13 +543,23 @@ pub fn build_command_palette() -> CommandPalette {
         .build();
     container.append(&scroll);
 
+    let discovery_subscription =
+        Rc::new(RefCell::new(None::<crate::mise::TaskDiscoverySubscription>));
+    let weak_subscription = Rc::downgrade(&discovery_subscription);
+    container.connect_visible_notify(move |container| {
+        if !container.is_visible() {
+            if let Some(slot) = weak_subscription.upgrade() {
+                slot.borrow_mut().take();
+            }
+        }
+    });
     CommandPalette {
         container,
         entry,
         list,
         mode: Rc::new(RefCell::new(PaletteMode::Default)),
         send_source: Rc::new(RefCell::new(None)),
-        discovery_poll_source: Rc::new(RefCell::new(None)),
+        discovery_subscription,
         worktree_listing: Rc::new(RefCell::new(None)),
         worktree_listing_error: Rc::new(RefCell::new(None)),
         worktree_listing_in_flight: Rc::new(Cell::new(false)),
@@ -606,11 +641,13 @@ fn repopulate_palette_list(palette: &CommandPalette, state: &Rc<RefCell<AppState
     sync_task_discovery(palette, state);
     ensure_worktree_listing(palette, state);
     ensure_palette_stores(palette, state);
+    render_palette_list(palette, state, query);
+}
+
+fn render_palette_list(palette: &CommandPalette, state: &Rc<RefCell<AppState>>, query: &str) {
     let entries = palette_entries(palette, state);
     let filtered = filtered_entries(&entries, query);
-    while let Some(child) = palette.list.first_child() {
-        palette.list.remove(&child);
-    }
+    crate::gtk_util::remove_all_children(&palette.list);
     for entry in filtered {
         palette.list.append(&make_row(entry));
     }
@@ -906,60 +943,63 @@ fn invalidate_worktree_listing(palette: &CommandPalette) {
     );
 }
 
-fn clear_task_discovery_poll(palette: &CommandPalette) {
-    if let Some(source_id) = palette.discovery_poll_source.borrow_mut().take() {
-        source_id.remove();
-    }
+fn clear_task_discovery_subscription(palette: &CommandPalette) {
+    palette.discovery_subscription.borrow_mut().take();
 }
 
-fn ensure_task_discovery_poll(palette: &CommandPalette, state: &Rc<RefCell<AppState>>) {
-    if palette.discovery_poll_source.borrow().is_some() {
+fn ensure_task_discovery_subscription(palette: &CommandPalette, state: &Rc<RefCell<AppState>>) {
+    clear_task_discovery_subscription(palette);
+    let Some(target) = active_task_target(&state.borrow()) else {
         return;
-    }
+    };
+    let active_tab_id = state.borrow().active_tab().map(|tab| tab.id);
+    let Some(identity) = crate::mise::TaskViewerIdentity::for_active(&state.borrow()) else {
+        return;
+    };
+    // The callback must not own the slot which owns its receiver task.
+    let slot = Rc::downgrade(&palette.discovery_subscription);
+    let palette_for_completion = palette.weak_discovery_view();
+    let state_for_completion = Rc::downgrade(state);
+    let source_id = crate::mise::subscribe_task_discovery_for_viewer(
+        state,
+        identity,
+        &target.clone(),
+        move |_| {
+            let Some(palette_for_completion) = palette_for_completion() else {
+                return;
+            };
+            let Some(state_for_completion) = state_for_completion.upgrade() else {
+                return;
+            };
+            let Some(slot) = slot.upgrade() else {
+                return;
+            };
+            slot.borrow_mut().take();
+            if !palette_for_completion.container.is_visible()
+                || !matches!(*palette_for_completion.mode.borrow(), PaletteMode::Default)
+                || active_task_target(&state_for_completion.borrow()).as_ref() != Some(&target)
+                || state_for_completion.borrow().active_tab().map(|tab| tab.id) != active_tab_id
+            {
+                return;
+            }
 
-    let palette_for_poll = palette.clone();
-    let state_for_poll = state.clone();
-    let source_id = glib::timeout_add_local(TASK_DISCOVERY_POLL_INTERVAL, move || {
-        if !palette_for_poll.container.is_visible()
-            || !matches!(*palette_for_poll.mode.borrow(), PaletteMode::Default)
-        {
-            palette_for_poll.discovery_poll_source.borrow_mut().take();
-            return glib::ControlFlow::Break;
-        }
-
-        repopulate_palette_list(
-            &palette_for_poll,
-            &state_for_poll,
-            &palette_for_poll.entry.text(),
-        );
-
-        let pending = {
-            let st = state_for_poll.borrow();
-            active_task_target(&st).is_some_and(|target| {
-                matches!(
-                    crate::mise::cached_task_discovery(&target),
-                    crate::mise::CachedTaskDiscovery::Pending
-                )
-            })
-        };
-
-        if pending {
-            glib::ControlFlow::Continue
-        } else {
-            palette_for_poll.discovery_poll_source.borrow_mut().take();
-            glib::ControlFlow::Break
-        }
-    });
+            render_palette_list(
+                &palette_for_completion,
+                &state_for_completion,
+                &palette_for_completion.entry.text(),
+            );
+        },
+    );
 
     palette
-        .discovery_poll_source
+        .discovery_subscription
         .borrow_mut()
         .replace(source_id);
 }
 
 fn sync_task_discovery(palette: &CommandPalette, state: &Rc<RefCell<AppState>>) {
     if !matches!(*palette.mode.borrow(), PaletteMode::Default) {
-        clear_task_discovery_poll(palette);
+        clear_task_discovery_subscription(palette);
         return;
     }
 
@@ -969,7 +1009,7 @@ fn sync_task_discovery(palette: &CommandPalette, state: &Rc<RefCell<AppState>>) 
     };
 
     let Some(target) = target else {
-        clear_task_discovery_poll(palette);
+        clear_task_discovery_subscription(palette);
         return;
     };
 
@@ -979,9 +1019,9 @@ fn sync_task_discovery(palette: &CommandPalette, state: &Rc<RefCell<AppState>>) 
     }
 
     match crate::mise::spawn_task_discovery(target) {
-        crate::mise::TaskDiscoveryRequest::UseCached => clear_task_discovery_poll(palette),
+        crate::mise::TaskDiscoveryRequest::UseCached => clear_task_discovery_subscription(palette),
         crate::mise::TaskDiscoveryRequest::Pending | crate::mise::TaskDiscoveryRequest::Start => {
-            ensure_task_discovery_poll(palette, state);
+            ensure_task_discovery_subscription(palette, state);
         }
     }
 }
@@ -1009,7 +1049,7 @@ pub fn show_palette(
     invalidate_palette_projects();
     invalidate_palette_views();
     invalidate_palette_templates();
-    clear_task_discovery_poll(palette);
+    clear_task_discovery_subscription(palette);
     repopulate_palette_list(palette, state, "");
     install_palette_handlers_and_show(palette, state, tab_list, term_stack, window);
 }
@@ -1023,7 +1063,7 @@ pub fn show_keybinding_help(
 ) {
     *palette.mode.borrow_mut() = PaletteMode::KeybindingHelp;
     *palette.send_source.borrow_mut() = None;
-    clear_task_discovery_poll(palette);
+    clear_task_discovery_subscription(palette);
     palette.entry.set_text("");
     repopulate_palette_list(palette, state, "");
     install_palette_handlers_and_show(palette, state, tab_list, term_stack, window);
@@ -1042,7 +1082,7 @@ pub fn open_send_to_pane_picker(
 ) {
     *palette.send_source.borrow_mut() = capture_send_source(state, last_output);
     *palette.mode.borrow_mut() = PaletteMode::SendToPane;
-    clear_task_discovery_poll(palette);
+    clear_task_discovery_subscription(palette);
     repopulate_palette_list(palette, state, "");
     install_palette_handlers_and_show(palette, state, tab_list, term_stack, window);
 }
@@ -1076,7 +1116,7 @@ pub fn open_relay_last_message_picker(
 ) {
     *palette.send_source.borrow_mut() = Some(relay_last_message_source(state));
     *palette.mode.borrow_mut() = PaletteMode::SendToPane;
-    clear_task_discovery_poll(palette);
+    clear_task_discovery_subscription(palette);
     repopulate_palette_list(palette, state, "");
     install_palette_handlers_and_show(palette, state, tab_list, term_stack, window);
 }
@@ -1094,7 +1134,7 @@ pub fn open_clipboard_history_picker(
 ) {
     *palette.send_source.borrow_mut() = None;
     *palette.mode.borrow_mut() = PaletteMode::ClipboardHistory;
-    clear_task_discovery_poll(palette);
+    clear_task_discovery_subscription(palette);
     repopulate_palette_list(palette, state, "");
     install_palette_handlers_and_show(palette, state, tab_list, term_stack, window);
 }
@@ -1111,7 +1151,7 @@ pub fn open_recent_files_picker(
 ) {
     *palette.send_source.borrow_mut() = None;
     *palette.mode.borrow_mut() = PaletteMode::RecentFiles;
-    clear_task_discovery_poll(palette);
+    clear_task_discovery_subscription(palette);
     repopulate_palette_list(palette, state, "");
     install_palette_handlers_and_show(palette, state, tab_list, term_stack, window);
 }
@@ -1772,6 +1812,11 @@ fn build_mise_task_entries(
             shortcut: None,
             action: PaletteAction::Noop,
         }),
+        crate::mise::CachedTaskDiscovery::Failed(reason) => entries.push(PaletteEntry {
+            label: format!("mise: {} (retry shortly)", reason.label()),
+            shortcut: None,
+            action: PaletteAction::Noop,
+        }),
         crate::mise::CachedTaskDiscovery::Missing => {}
     }
 }
@@ -2126,8 +2171,10 @@ fn open_registered_project(
                             .find_tab_mut(tab_id)
                             .and_then(|tab| tab.panes.leaf_mut(tab.focused_pane_id))
                         {
-                            pane.location_state.cwd = Some(working_dir.clone());
-                            pane.location_state.cwd_host = Some(host_name.clone());
+                            pane.update_location_cache(
+                                Some(working_dir.clone()),
+                                Some(host_name.clone()),
+                            );
                         }
                         wire_project_tab(
                             state,
@@ -2313,7 +2360,7 @@ fn execute_action(
     match action {
         // ── Navigation / UI ──────────────────────────────────────────────────
         PaletteAction::Activate(action_name) => {
-            dispatch_activate(*action_name, window);
+            crate::keybindings::activate(window, *action_name);
             false
         }
         PaletteAction::Noop => true,
@@ -2678,22 +2725,6 @@ fn dispatch_send_to_pane(
 
 // ── execute_action dispatch helpers ──────────────────────────────────────────
 
-/// Activate a GAction by its "win.<name>" string.
-fn dispatch_activate(action: crate::keybindings::Action, window: &adw::ApplicationWindow) {
-    let gaction_name = action.gaction_name();
-    if let Some(name) = gaction_name.strip_prefix("win.") {
-        if let Some(gaction) = window.lookup_action(name) {
-            if let Some(simple) = gaction.downcast_ref::<gio::SimpleAction>() {
-                simple.activate(None);
-                return;
-            }
-        }
-    }
-    // The typed enum guarantees the *name* exists; it cannot guarantee the
-    // window registered a handler for it. Say so rather than no-oping silently.
-    eprintln!("taarof: no window action registered for {gaction_name}; palette entry did nothing");
-}
-
 /// Switch to the tab identified by `tab_id` and focus its terminal.
 fn dispatch_switch_tab(
     tab_id: u32,
@@ -2843,16 +2874,20 @@ struct SendTargetPane {
     label: String,
 }
 
-/// Human-readable activity label for a pane, matching the socket/HTTP vocabulary
-/// (see `api::agent_activity_state_label`).
-fn send_activity_label(state: crate::workspace::AgentActivityState) -> &'static str {
-    use crate::workspace::AgentActivityState;
-    match state {
-        AgentActivityState::Idle => "idle",
-        AgentActivityState::Running => "running",
-        AgentActivityState::WaitingInput => "waiting-input",
-        AgentActivityState::Errored => "errored",
-        AgentActivityState::Done => "done",
+fn send_target_pane_label(
+    agent_label: &str,
+    pane_id: u32,
+    state: Option<crate::workspace::AgentActivityState>,
+    has_shell: bool,
+) -> String {
+    let activity =
+        state
+            .map(|state| state.as_wire())
+            .unwrap_or(if has_shell { "idle" } else { "" });
+    if activity.is_empty() {
+        format!("{agent_label} · pane {pane_id}")
+    } else {
+        format!("{agent_label} · pane {pane_id} · {activity}")
     }
 }
 
@@ -2892,15 +2927,13 @@ fn send_target_panes(st: &AppState) -> Vec<SendTargetPane> {
                 .find(|instance| instance.pane_id == leaf.pane_id)
                 .map(|instance| instance.instance_label.clone())
                 .unwrap_or_else(|| "shell".to_string());
-            let activity = tab
-                .pane_agent_activity(leaf.pane_id)
-                .map(|activity| send_activity_label(activity.state))
-                .unwrap_or(if leaf.shell_pid.is_some() { "idle" } else { "" });
-            let label = if activity.is_empty() {
-                format!("{agent_label} · pane {}", leaf.pane_id)
-            } else {
-                format!("{agent_label} · pane {} · {activity}", leaf.pane_id)
-            };
+            let label = send_target_pane_label(
+                &agent_label,
+                leaf.pane_id,
+                tab.pane_agent_activity(leaf.pane_id)
+                    .map(|activity| activity.state),
+                leaf.shell_pid.is_some(),
+            );
             panes.push(SendTargetPane {
                 tab_id: tab.id,
                 pane_id: leaf.pane_id,
@@ -4694,6 +4727,36 @@ pub(crate) fn spawn_command_in_new_tab(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn send_target_pane_label_producer_pins_every_activity_state() {
+        use crate::workspace::AgentActivityState;
+        for (state, label) in [
+            (AgentActivityState::Idle, "codex · pane 7 · idle"),
+            (AgentActivityState::Running, "codex · pane 7 · running"),
+            (
+                AgentActivityState::WaitingInput,
+                "codex · pane 7 · waiting-input",
+            ),
+            (AgentActivityState::Errored, "codex · pane 7 · errored"),
+            (AgentActivityState::Done, "codex · pane 7 · done"),
+        ] {
+            for has_shell in [false, true] {
+                assert_eq!(
+                    super::send_target_pane_label("codex", 7, Some(state), has_shell),
+                    label
+                );
+            }
+        }
+        assert_eq!(
+            super::send_target_pane_label("shell", 7, None, true),
+            "shell · pane 7 · idle"
+        );
+        assert_eq!(
+            super::send_target_pane_label("shell", 7, None, false),
+            "shell · pane 7"
+        );
+    }
+
     use super::*;
     use crate::pane::PaneNode;
     use crate::workspace::{Tab, TabKind};
@@ -5104,6 +5167,159 @@ mod tests {
         assert!(entries
             .iter()
             .any(|entry| entry.label == "mise: discovering tasks..."));
+    }
+
+    #[test]
+    fn task_viewer_worktree_direct_activation_rejects_away_back() {
+        let _guard = crate::mise::task_discovery_test_guard();
+        crate::mise::clear_task_discovery_cache_for_test();
+        let (state, project) = state_with_attention(false);
+        let project_path = project.to_string_lossy().into_owned();
+        let other_path = format!("{project_path}-other");
+        {
+            let mut st = state.borrow_mut();
+            st.create_workspace("other", Some(other_path.clone()));
+            st.active_ws_mut().unwrap().tabs.push(stub_tab(22, "other"));
+            st.register_task_tab_epoch(22);
+            st.activate_tab(11).unwrap();
+        }
+        let target = active_task_target(&state.borrow()).unwrap();
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                crate::mise::set_pending_task_discovery_for_test(&target);
+                let calls = Rc::new(RefCell::new(Vec::new()));
+                let palette_calls = calls.clone();
+                let palette = crate::mise::subscribe_task_discovery_for_viewer(
+                    &state,
+                    crate::mise::TaskViewerIdentity::for_active(&state.borrow()).unwrap(),
+                    &target,
+                    move |_| palette_calls.borrow_mut().push("old palette"),
+                );
+                let row_calls = calls.clone();
+                let row = crate::mise::subscribe_task_discovery_for_viewer(
+                    &state,
+                    crate::mise::TaskViewerIdentity::for_tab(&state.borrow(), 11).unwrap(),
+                    &target,
+                    move |_| row_calls.borrow_mut().push("current row"),
+                );
+                assert!(matches!(
+                    ensure_worktree_workspace_state(&state, &other_path),
+                    WorktreeWorkspaceState::Existing { tab_id: 22, .. }
+                ));
+                assert!(matches!(
+                    ensure_worktree_workspace_state(&state, &project_path),
+                    WorktreeWorkspaceState::Existing { tab_id: 11, .. }
+                ));
+                crate::mise::complete_current_task_discovery_for_test(&target, Ok(Vec::new()));
+                while context.pending() {
+                    context.iteration(false);
+                }
+                assert_eq!(*calls.borrow(), vec!["current row"]);
+                drop((palette, row));
+            })
+            .unwrap();
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires an owned GTK display (xvfb-run)"]
+    fn task_discovery_palette_subscription_gtk_lifecycle() {
+        let _glib_guard = crate::glib_main_context_test_guard();
+        let _guard = crate::mise::task_discovery_test_guard();
+        gtk::init().expect("owned GTK display");
+        crate::mise::clear_task_discovery_cache_for_test();
+        let (state, project) = state_with_attention(false);
+        let target = active_task_target(&state.borrow()).unwrap();
+        let palette = build_command_palette();
+        palette.container.set_visible(true);
+        let context = glib::MainContext::default();
+        let drain = || {
+            while context.pending() {
+                context.iteration(false);
+            }
+        };
+
+        crate::mise::set_pending_task_discovery_for_test(&target);
+        ensure_task_discovery_subscription(&palette, &state);
+        assert_eq!(crate::mise::task_subscriber_count_for_test(), 1);
+        let marker = gtk::ListBoxRow::new();
+        palette.list.append(&marker);
+        crate::mise::complete_current_task_discovery_for_test(&target, Ok(Vec::new()));
+        drain();
+        assert!(
+            marker.parent().is_none(),
+            "valid completion renders the list once"
+        );
+        assert!(palette.discovery_subscription.borrow().is_none());
+        let marker = gtk::ListBoxRow::new();
+        palette.list.append(&marker);
+        drain();
+        assert!(marker.parent().is_some(), "no recurring completion repaint");
+
+        crate::mise::set_pending_task_discovery_for_test(&target);
+        ensure_task_discovery_subscription(&palette, &state);
+        crate::mise::complete_current_task_discovery_for_test(&target, Ok(Vec::new()));
+        palette.container.set_visible(false);
+        assert!(palette.discovery_subscription.borrow().is_none());
+        palette.container.set_visible(true);
+        drain();
+        assert!(
+            marker.parent().is_some(),
+            "hide/show rejects queued old viewer"
+        );
+
+        crate::mise::set_pending_task_discovery_for_test(&target);
+        ensure_task_discovery_subscription(&palette, &state);
+        crate::mise::complete_current_task_discovery_for_test(&target, Ok(Vec::new()));
+        *palette.mode.borrow_mut() = PaletteMode::KeybindingHelp;
+        sync_task_discovery(&palette, &state);
+        *palette.mode.borrow_mut() = PaletteMode::Default;
+        drain();
+        assert!(
+            marker.parent().is_some(),
+            "mode away/back rejects queued old viewer"
+        );
+
+        crate::mise::set_pending_task_discovery_for_test(&target);
+        ensure_task_discovery_subscription(&palette, &state);
+        let active = state.borrow().active_tab().unwrap().id;
+        let workspace = state.borrow().active_workspace;
+        state.borrow_mut().create_workspace("away", None);
+        state.borrow_mut().activate_workspace(workspace).unwrap();
+        state.borrow_mut().activate_tab(active).unwrap();
+        crate::mise::complete_current_task_discovery_for_test(&target, Ok(Vec::new()));
+        drain();
+        assert!(
+            marker.parent().is_some(),
+            "selection away/back rejects queued old viewer"
+        );
+        clear_task_discovery_subscription(&palette);
+
+        crate::mise::set_pending_task_discovery_for_test(&target);
+        ensure_task_discovery_subscription(&palette, &state);
+        crate::mise::complete_current_task_discovery_for_test(
+            &target,
+            Err(crate::mise::DiscoveryFailure::InvalidJson),
+        );
+        drain();
+        assert!(
+            marker.parent().is_none(),
+            "typed failure settles the active palette"
+        );
+        assert!(palette.discovery_subscription.borrow().is_none());
+
+        crate::mise::set_pending_task_discovery_for_test(&target);
+        ensure_task_discovery_subscription(&palette, &state);
+        let weak_container = palette.container.downgrade();
+        drop(palette);
+        drain();
+        assert_eq!(crate::mise::task_subscriber_count_for_test(), 0);
+        assert!(
+            weak_container.upgrade().is_none(),
+            "pending callback cannot retain widgets"
+        );
+        std::fs::remove_dir_all(project).unwrap();
     }
 
     #[test]

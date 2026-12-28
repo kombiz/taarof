@@ -12,7 +12,7 @@ on:
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'dispatch' || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -40,6 +40,7 @@ jobs:
             libadwaita-1-dev \
             libgtk-4-dev \
             libgtksourceview-5-dev \
+            libsqlite3-dev \
             libvte-2.91-gtk4-dev \
             pkg-config \
             tar
@@ -66,7 +67,7 @@ jobs:
           test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
 
       - name: Install Node.js
         uses: actions/setup-node@v4
@@ -76,7 +77,7 @@ jobs:
           cache-dependency-path: taarof-web/package-lock.json
 
       - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build taarof-web
         run: npm ci --include=dev && npm run build
@@ -97,6 +98,28 @@ jobs:
       - name: Verify release checksum
         run: sha256sum -c taarof-linux-x86_64.tar.gz.sha256
         working-directory: dist/release
+
+      - name: Prove exact-head launcher installations
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -eu
+          source_sha="$(git rev-parse HEAD)"
+          receipts="$GITHUB_WORKSPACE/dist/launcher-receipts"
+          mkdir -p "$receipts"
+          for route in local bundle; do
+            prefix="$(mktemp -d)"
+            if [ "$route" = local ]; then
+              bash packaging/linux/install-local.sh "$prefix"
+            else
+              bash dist/release/taarof-linux-x86_64/install.sh "$prefix"
+            fi
+            bash testing/e2e-gui/run-agent-launcher-e2e.sh \
+              --prefix "$prefix" \
+              --package-dir "$GITHUB_WORKSPACE/dist/release/taarof-linux-x86_64" \
+              --package-archive "$GITHUB_WORKSPACE/dist/release/taarof-linux-x86_64.tar.gz" \
+              --source-sha "$source_sha" \
+              --receipt "$receipts/$route.json"
+          done
 
       # Provenance is a release asset, not an optional enhancement. If the
       # configured GitHub attestation service cannot persist this bundle, stop
@@ -130,6 +153,14 @@ jobs:
             dist/release/taarof-linux-x86_64.tar.gz.intoto.jsonl
           if-no-files-found: error
 
+      - name: Retain exact-head launcher receipts
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: exact-head-launcher-receipts
+          path: dist/launcher-receipts/*.json
+          if-no-files-found: error
+
   publish-github-release:
     needs: linux-tarball
     if: github.repository == 'kombiz/taarof' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -137,6 +168,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      # linux-tarball runs as root in a container over this shared workspace
+      # and can leave a root-owned dist/release on this runner. Reclaim it so
+      # the download can overwrite earlier assets (#101).
+      - name: Reclaim workspace ownership
+        run: |
+          sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" \
+            || echo "::warning::Could not reclaim workspace ownership; the download may fail on root-owned leftovers (#101)."
+
       - name: Download release artifact
         uses: actions/download-artifact@v4
         with:
@@ -157,7 +196,7 @@ jobs:
       # checksum are present; the asset-set check proves provenance is present
       # too. Keep the publisher strict as a second line of defense.
       - name: Publish GitHub Release assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             dist/release/taarof-linux-x86_64.tar.gz

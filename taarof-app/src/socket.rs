@@ -56,6 +56,42 @@ pub(crate) use self::registry::refresh_registry_identity;
 use self::runtime_dir::{runtime_dir_resolution, socket_path_in, validate_socket_path_length};
 
 const SOCKET_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const SOCKET_MAX_CONNECTIONS: usize = 32;
+const SOCKET_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+// The permit owns a connection slot until its worker has finished every phase,
+// including response delivery. Unwinding and thread-spawn failures release it.
+struct SocketConnectionPermit(Arc<Mutex<usize>>);
+
+impl SocketConnectionPermit {
+    fn acquire(active: &Arc<Mutex<usize>>, limit: usize) -> Option<Self> {
+        let mut count = active.lock().unwrap_or_else(|error| error.into_inner());
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(Self(active.clone()))
+    }
+}
+
+impl Drop for SocketConnectionPermit {
+    fn drop(&mut self) {
+        let mut count = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        *count -= 1;
+    }
+}
+
+fn spawn_socket_connection_worker(
+    permit: SocketConnectionPermit,
+    handler: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("socket-connection".into())
+        .spawn(move || {
+            let _permit = permit;
+            handler();
+        })
+}
 const SPLIT_IDEMPOTENCY_MAX_KEY_BYTES: usize = 128;
 const SPLIT_IDEMPOTENCY_MAX_RECORDS: usize = 256;
 const SPLIT_IDEMPOTENCY_TTL: Duration = Duration::from_secs(10 * 60);
@@ -154,8 +190,7 @@ fn correlate_native_turn(
     evidence: Option<&agents::ProviderNativeTurnId>,
 ) -> Option<agents::ProviderNativeTurnId> {
     let provider = turn.provider.as_deref()?;
-    if !matches!(provider, "claude" | "codex")
-        || current.provider.as_deref() != Some(provider)
+    if current.provider.as_deref() != Some(provider)
         || current.provider_shell_pid != turn.provider_shell_pid
         || current.provider_session_id != turn.provider_session_id
         || turn
@@ -611,8 +646,9 @@ fn dispatch_socket_message(
     response_tx: mpsc::Sender<SocketResponse>,
     control_guard: Option<crate::http::HttpControlRequestGuard>,
 ) {
+    let event_action = socket_message_event_action(&msg);
     if let SocketMessage::CloseTab { tab } = msg {
-        record_socket_message_event(state, &SocketMessage::CloseTab { tab: tab.clone() });
+        record_socket_message_event(state, event_action);
         dispatch_close_tab_socket(state, dispatch, &tab, response_tx);
         return;
     }
@@ -639,15 +675,7 @@ fn dispatch_socket_message(
             host,
             ssh_target,
         } => {
-            record_socket_message_event(
-                state,
-                &SocketMessage::AttachSession {
-                    expected_agent: expected_agent.clone(),
-                    session_name: session_name.clone(),
-                    host: host.clone(),
-                    ssh_target: ssh_target.clone(),
-                },
-            );
+            record_socket_message_event(state, event_action);
             if let Some(target) = expected_agent {
                 if target.session_name != session_name
                     || target.ssh_target != ssh_target
@@ -716,13 +744,7 @@ fn dispatch_socket_message(
             return;
         }
         SocketMessage::ClosePane { tab, pane } => {
-            record_socket_message_event(
-                state,
-                &SocketMessage::ClosePane {
-                    tab: tab.clone(),
-                    pane,
-                },
-            );
+            record_socket_message_event(state, event_action);
             dispatch_close_pane_socket(
                 state,
                 term_stack,
@@ -734,14 +756,7 @@ fn dispatch_socket_message(
             return;
         }
         SocketMessage::PromptAgent { tab, pane, prompt } => {
-            record_socket_message_event(
-                state,
-                &SocketMessage::PromptAgent {
-                    tab: tab.clone(),
-                    pane,
-                    prompt: String::new(),
-                },
-            );
+            record_socket_message_event(state, event_action);
             dispatch_prompt_agent_socket(state, window, &tab, pane, prompt, response_tx);
             return;
         }
@@ -751,15 +766,7 @@ fn dispatch_socket_message(
             scrollback,
             max_output_bytes,
         } => {
-            record_socket_message_event(
-                state,
-                &SocketMessage::WaitAgentTurn {
-                    turn_token: String::new(),
-                    timeout_seconds,
-                    scrollback,
-                    max_output_bytes,
-                },
-            );
+            record_socket_message_event(state, event_action);
             dispatch_wait_agent_turn(
                 state,
                 turn_token,
@@ -771,25 +778,13 @@ fn dispatch_socket_message(
             return;
         }
         SocketMessage::CancelAgentTurn { turn_token } => {
-            record_socket_message_event(
-                state,
-                &SocketMessage::CancelAgentTurn {
-                    turn_token: String::new(),
-                },
-            );
+            record_socket_message_event(state, event_action);
             let response = cancel_agent_turn(&turn_token);
             let _ = response_tx.send(response);
             return;
         }
         SocketMessage::SendKeys { tab, pane, keys } => {
-            record_socket_message_event(
-                state,
-                &SocketMessage::SendKeys {
-                    tab: tab.clone(),
-                    pane,
-                    keys: keys.clone(),
-                },
-            );
+            record_socket_message_event(state, event_action);
             dispatch_send_keys_socket(
                 state,
                 window,
@@ -806,15 +801,7 @@ fn dispatch_socket_message(
             cols,
             rows,
         } => {
-            record_socket_message_event(
-                state,
-                &SocketMessage::ResizePane {
-                    tab: tab.clone(),
-                    pane,
-                    cols,
-                    rows,
-                },
-            );
+            record_socket_message_event(state, event_action);
             dispatch_resize_pane_control(
                 state,
                 window,
@@ -826,19 +813,21 @@ fn dispatch_socket_message(
             );
             return;
         }
+        SocketMessage::QueryAgentSessions { schema } => {
+            dispatch_query_agent_sessions_socket(
+                state,
+                crate::agent_sessions::default_catalog(),
+                schema,
+                response_tx,
+            );
+            return;
+        }
         SocketMessage::CreateTmuxTab {
             name,
             host,
             working_dir,
         } => {
-            record_socket_message_event(
-                state,
-                &SocketMessage::CreateTmuxTab {
-                    name: name.clone(),
-                    host: host.clone(),
-                    working_dir: working_dir.clone(),
-                },
-            );
+            record_socket_message_event(state, event_action);
             dispatch_create_tmux_tab_socket(
                 state,
                 term_stack,
@@ -956,13 +945,13 @@ fn strip_prepared_tmux_backings(
     let mut st = state.borrow_mut();
     if let Some(tab) = st.find_tab_mut(tab_id) {
         for leaf in tab.panes.leaves_mut() {
-            if leaf.tmux_backing.as_ref().is_some_and(&matches) {
+            if leaf.tmux_backing.as_ref().is_some_and(matches) {
                 leaf.tmux_backing = None;
             }
         }
     }
     for ((current_tab_id, _), pane) in &mut st.headless_panes {
-        if *current_tab_id == tab_id && pane.tmux_backing.as_ref().is_some_and(&matches) {
+        if *current_tab_id == tab_id && pane.tmux_backing.as_ref().is_some_and(matches) {
             pane.tmux_backing = None;
         }
     }
@@ -1281,7 +1270,23 @@ fn pane_agent_state_label(state: &AppState, tab_id: u32, pane_id: u32) -> Option
     state
         .find_tab(tab_id)
         .and_then(|(_, tab)| tab.pane_agent_activity.get(&pane_id))
-        .map(|activity| agents::turn_state_label(activity.state).to_string())
+        .map(|activity| activity.state.as_wire().to_string())
+}
+
+fn socket_agent_activity_event_payload(
+    tab_id: u32,
+    tab_name: &str,
+    pane_id: u32,
+    state: AgentActivityState,
+    source: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "tab_id": tab_id,
+        "tab_name": tab_name,
+        "pane_id": pane_id,
+        "state": state.as_wire(),
+        "source": source,
+    })
 }
 
 fn cleanup_agent_turns(now: Instant) {
@@ -1963,12 +1968,21 @@ fn spawn_socket_listener_thread(
     const SOCKET_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
     std::thread::spawn(move || {
+        let active_connections = Arc::new(Mutex::new(0));
         for stream in listener.incoming() {
             match stream {
                 Ok(conn) => {
+                    let Some(permit) = SocketConnectionPermit::acquire(
+                        &active_connections,
+                        SOCKET_MAX_CONNECTIONS,
+                    ) else {
+                        // No request was admitted; close without starting a worker.
+                        drop(conn);
+                        continue;
+                    };
                     let tx = tx.clone();
                     let history_reader = history_reader.clone();
-                    std::thread::spawn(move || {
+                    if let Err(error) = spawn_socket_connection_worker(permit, move || {
                         handle_socket_connection(
                             conn,
                             tx,
@@ -1976,7 +1990,9 @@ fn spawn_socket_listener_thread(
                             SOCKET_READ_TIMEOUT,
                             SOCKET_RESPONSE_TIMEOUT,
                         );
-                    });
+                    }) {
+                        eprintln!("taarof: socket worker spawn error: {error}");
+                    }
                 }
                 Err(error) => {
                     eprintln!("taarof: socket accept error: {error}");
@@ -2443,7 +2459,9 @@ enum PaneControlTarget {
     Tmux(Box<crate::pane::TmuxBacking>),
 }
 
-fn record_socket_message_event(state: &Rc<RefCell<AppState>>, msg: &SocketMessage) {
+/// Capture before consuming a message. This event skip set intentionally differs
+/// from the broader read-only protocol classification.
+fn socket_message_event_action(msg: &SocketMessage) -> Option<&'static str> {
     if matches!(
         msg,
         SocketMessage::QueryState
@@ -2452,13 +2470,18 @@ fn record_socket_message_event(state: &Rc<RefCell<AppState>>, msg: &SocketMessag
             | SocketMessage::QueryAgentSessions { .. }
             | SocketMessage::ListTabs
     ) {
-        return;
+        return None;
     }
+    Some(socket_message_action(msg))
+}
+
+fn record_socket_message_event(state: &Rc<RefCell<AppState>>, action: Option<&'static str>) {
+    let Some(action) = action else { return };
 
     RuntimeHandle::from_shared_state(state.clone()).emit_event(
         "socket_message_received",
         serde_json::json!({
-            "action": socket_message_action(msg),
+            "action": action,
         }),
     );
 }
@@ -2470,7 +2493,7 @@ fn handle_socket_message(
     window: &adw::ApplicationWindow,
     msg: SocketMessage,
 ) -> SocketResponse {
-    record_socket_message_event(state, &msg);
+    record_socket_message_event(state, socket_message_event_action(&msg));
 
     match msg {
         SocketMessage::Notify { tab, message } => {
@@ -2707,7 +2730,9 @@ fn handle_socket_message(
         SocketMessage::QueryHistory { .. } => {
             SocketResponse::err("query-history must be handled by the socket listener thread")
         }
-        SocketMessage::QueryAgentSessions { schema } => handle_query_agent_sessions(state, schema),
+        SocketMessage::QueryAgentSessions { .. } => {
+            SocketResponse::err("query-agent-sessions must use asynchronous socket dispatch")
+        }
         SocketMessage::AgentWorkspace {
             branch,
             command,
@@ -3005,16 +3030,6 @@ fn retarget_tab_attention_to_remaining_activity(tab: &mut crate::Tab) -> bool {
     true
 }
 
-fn socket_activity_state_label(state: SocketActivityState) -> &'static str {
-    match state {
-        SocketActivityState::Idle => "idle",
-        SocketActivityState::Running => "running",
-        SocketActivityState::WaitingInput => "waiting-input",
-        SocketActivityState::Errored => "errored",
-        SocketActivityState::Done => "done",
-    }
-}
-
 fn handle_work_context_message(
     state: &Rc<RefCell<AppState>>,
     tab_target: Option<&String>,
@@ -3256,13 +3271,8 @@ fn handle_agent_status_message(
             }
         }
 
-        activity_event = serde_json::json!({
-            "tab_id": tab.id,
-            "tab_name": tab.name,
-            "pane_id": pane_id,
-            "state": socket_activity_state_label(activity_state),
-            "source": source,
-        });
+        activity_event =
+            socket_agent_activity_event_payload(tab.id, &tab.name, pane_id, activity_state, source);
     }
 
     RuntimeHandle::from_shared_state(state.clone())
@@ -4139,6 +4149,7 @@ fn route_agent_workspace_socket_message(
     msg: SocketMessage,
     response_tx: &mpsc::Sender<SocketResponse>,
 ) -> Option<SocketMessage> {
+    let event_action = socket_message_event_action(&msg);
     let SocketMessage::AgentWorkspace {
         branch,
         command,
@@ -4148,15 +4159,7 @@ fn route_agent_workspace_socket_message(
     else {
         return Some(msg);
     };
-    record_socket_message_event(
-        state,
-        &SocketMessage::AgentWorkspace {
-            branch: branch.clone(),
-            command: command.clone(),
-            repo: repo.clone(),
-            timeout_seconds,
-        },
-    );
+    record_socket_message_event(state, event_action);
     dispatch_agent_workspace(
         &AgentWorkspaceDispatchContext {
             state: state.clone(),
@@ -4508,7 +4511,7 @@ async fn verify_live_attach(
                 && agent
                     .agent_name
                     .as_deref()
-                    .map(agent_session_core::legacy::normalize_agent_name)
+                    .map(agent_session_core::discovery::normalize_agent_name)
                     .as_deref()
                     == Some(target.stable_ref.provider_id.as_str())
                 && agent.session_id.as_deref() == Some(target.stable_ref.session_id.as_str())
@@ -4531,17 +4534,58 @@ async fn verify_live_attach(
     Ok(())
 }
 
-fn handle_query_agent_sessions(
+/// Publish the remote probe inventory from GTK, run the provider scan off GTK,
+/// then read live bindings and evidence and serialize back on the main context.
+/// Both v1 bindings and v2 evidence are read after the worker, so a pane that
+/// changed during the scan is reported as it is now, without rescanning.
+fn dispatch_query_agent_sessions_socket(
     state: &Rc<RefCell<AppState>>,
+    catalog: Arc<crate::agent_sessions::AgentSessionCatalog>,
     schema: crate::agent_sessions::SessionSchema,
+    response_tx: mpsc::Sender<SocketResponse>,
+) {
+    const ACTION: &str = "query-agent-sessions";
+    // The scan's remote probe reads the ssh targets published from GTK.
+    let published = run_socket_handler_safely(ACTION, || {
+        crate::agent_sessions::publish_live_remote_ssh_targets(&state.borrow());
+        SocketResponse::ok()
+    });
+    if !published.ok {
+        let _ = response_tx.send(published);
+        return;
+    }
+    let state = state.clone();
+    glib::spawn_future_local(async move {
+        let scan = gio::spawn_blocking(move || {
+            let discovery = catalog.discovery_blocking();
+            let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+            (discovery, hostname)
+        })
+        .await;
+        let response = match scan {
+            Ok((discovery, hostname)) => run_socket_handler_safely(ACTION, || {
+                agent_sessions_response(&state, discovery, schema, &hostname)
+            }),
+            Err(_) => SocketResponse::err("agent session scan failed"),
+        };
+        let _ = response_tx.send(response);
+    });
+}
+
+fn agent_sessions_response(
+    state: &Rc<RefCell<AppState>>,
+    discovery: crate::agent_sessions::AgentSessionDiscovery,
+    schema: crate::agent_sessions::SessionSchema,
+    hostname: &str,
 ) -> SocketResponse {
-    let live_bindings = {
+    let (live_bindings, live) = {
         let st = state.borrow();
-        crate::agent_sessions::build_live_agent_bindings(&st)
+        (
+            crate::agent_sessions::build_live_agent_bindings(&st),
+            crate::agent_sessions::build_live_session_evidence(&st, hostname.trim()),
+        )
     };
-    let snapshot = crate::agent_sessions::default_catalog().snapshot_blocking(live_bindings);
-    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-    let live = crate::agent_sessions::build_live_session_evidence(&state.borrow(), hostname.trim());
+    let snapshot = crate::agent_sessions::finalize_snapshot(discovery, &live_bindings);
     match crate::agent_sessions::snapshot_value_with_live(snapshot, schema, Some(&live)) {
         Ok(data) => SocketResponse::ok_with_data(data),
         Err(error) => SocketResponse::err(format!(
@@ -4624,35 +4668,88 @@ fn write_json_response(
     conn: &mut std::os::unix::net::UnixStream,
     response: SocketResponse,
 ) -> std::io::Result<()> {
-    let payload = serde_json::to_vec(&response)
+    write_json_response_with_timeout(conn, response, SOCKET_DELIVERY_TIMEOUT)
+}
+
+fn write_json_response_with_timeout(
+    conn: &mut std::os::unix::net::UnixStream,
+    response: SocketResponse,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let started = Instant::now();
+    let mut payload = serde_json::to_vec(&response)
         .unwrap_or_else(|_| br#"{"ok":false,"error":"failed to serialize response"}"#.to_vec());
-    conn.write_all(&payload)?;
-    conn.write_all(b"\n")
+    payload.push(b'\n');
+    // A blocking send can keep making progress inside one syscall while the
+    // peer trickles reads. Poll nonblocking sends against one absolute budget.
+    conn.set_nonblocking(true)?;
+    let mut pending = payload.as_slice();
+    while !pending.is_empty() {
+        let remaining = timeout
+            .checked_sub(started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "socket response delivery deadline exceeded",
+                )
+            })?;
+        match conn.write(pending) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(written) => pending = &pending[written..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let mut descriptor = libc::pollfd {
+                    fd: conn.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let wait_ms = remaining
+                    .as_millis()
+                    .saturating_add(1)
+                    .min(i32::MAX as u128) as i32;
+                // SAFETY: descriptor is a valid pollfd for the owned stream;
+                // poll only borrows it for this bounded wait.
+                if unsafe { libc::poll(&mut descriptor, 1, wait_ms) } < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    // Delivery failure only ends transport ownership. It never cancels a
+    // queued/applied mutation or establishes that retrying it is safe.
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         agent_turn_stop_outcome, alert_event_payload, apply_agent_turn_events, apply_notify_state,
         bind_socket_listener, bounded_agent_output, cancel_agent_turn, cleanup_socket,
         cleanup_stale_socket_registry_file, clear_tab_attention, close_tab_plan,
         correlate_native_turn, detached_session_list_payload, dispatch_notify_message,
-        dispatch_socket_message, ensure_agent_worktree, handle_device_revoke, handle_list_tabs,
-        handle_pairing_confirm, handle_pairing_offer, handle_pairing_pending,
-        handle_pairing_reject, handle_query_events, handle_query_state, handle_socket_connection,
-        idempotent_split, preferred_agent_workspace_tab_id, prepare_tab_close, process_exists,
-        record_socket_message_event, registry_path_in, resolve_agent_status_pane_target,
-        resolve_agent_workspace_repo_path, resolve_detached_session_for_attach,
-        resolve_tab_id_for_target_in_state, resolve_workspace_id_for_target_in_state,
-        retarget_tab_attention_to_remaining_activity, route_agent_workspace_socket_message,
-        run_socket_handler_safely, select_runtime_dir, socket_message_action,
-        socket_message_is_read_only, socket_path_in, spawn_socket_dispatch_router,
-        spawn_socket_listener_thread, truncate_utf8_tail, validate_agent_prompt,
-        validate_agent_status_source, validate_agent_turn_output_limit,
-        validate_agent_turn_timeout, validate_get_text_scrollback, validate_runtime_dir,
-        validate_runtime_dir_attributes, validate_socket_command_input,
-        validate_socket_path_length, validate_split_idempotency_key, CloseTabPlan,
-        NativeTurnBoundary, PendingAgentTurn, RuntimeDirIssue, SocketActivityState,
+        dispatch_query_agent_sessions_socket, dispatch_socket_message, ensure_agent_worktree,
+        handle_device_revoke, handle_list_tabs, handle_pairing_confirm, handle_pairing_offer,
+        handle_pairing_pending, handle_pairing_reject, handle_query_events, handle_query_state,
+        handle_socket_connection, idempotent_split, preferred_agent_workspace_tab_id,
+        prepare_tab_close, process_exists, record_socket_message_event, registry_path_in,
+        resolve_agent_status_pane_target, resolve_agent_workspace_repo_path,
+        resolve_detached_session_for_attach, resolve_tab_id_for_target_in_state,
+        resolve_workspace_id_for_target_in_state, retarget_tab_attention_to_remaining_activity,
+        route_agent_workspace_socket_message, run_socket_handler_safely, select_runtime_dir,
+        socket_message_action, socket_message_event_action, socket_message_is_read_only,
+        socket_path_in, spawn_socket_dispatch_router, spawn_socket_listener_thread,
+        truncate_utf8_tail, validate_agent_prompt, validate_agent_status_source,
+        validate_agent_turn_output_limit, validate_agent_turn_timeout,
+        validate_get_text_scrollback, validate_runtime_dir, validate_runtime_dir_attributes,
+        validate_socket_command_input, validate_socket_path_length, validate_split_idempotency_key,
+        CloseTabPlan, NativeTurnBoundary, PendingAgentTurn, RuntimeDirIssue, SocketActivityState,
         SocketDispatchContext, SocketMessage, SocketRegistry, SocketResponse,
         SplitIdempotencyState, SplitTarget, AGENT_TURNS, AGENT_WORKSPACE_TEST_DELAY_FINISHED,
         AGENT_WORKSPACE_TEST_DELAY_MS, AGENT_WORKSPACE_TEST_DELAY_STARTED,
@@ -4673,11 +4770,10 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::rc::Rc;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Mutex,
+        mpsc, Arc, Mutex,
     };
     use std::time::Instant;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -4886,6 +4982,35 @@ mod tests {
         let mut old_id = current.clone();
         old_id.native_turn_id.as_mut().unwrap().id = "old-turn".into();
         assert!(correlate_native_turn(&turn, &old_id, old_id.native_turn_id.as_ref()).is_none());
+        let mut wrong_pid = current.clone();
+        wrong_pid.provider_shell_pid = Some(43);
+        assert!(
+            correlate_native_turn(&turn, &wrong_pid, wrong_pid.native_turn_id.as_ref()).is_none()
+        );
+        let mut wrong_session = current.clone();
+        wrong_session.provider_session_id = Some("other-provider-session".into());
+        assert!(correlate_native_turn(
+            &turn,
+            &wrong_session,
+            wrong_session.native_turn_id.as_ref()
+        )
+        .is_none());
+        let mut wrong_provider = current.clone();
+        wrong_provider.provider = Some("other-provider".into());
+        assert!(correlate_native_turn(
+            &turn,
+            &wrong_provider,
+            wrong_provider.native_turn_id.as_ref()
+        )
+        .is_none());
+        let mut wrong_evidence = current.clone();
+        wrong_evidence.native_turn_id.as_mut().unwrap().provider = "other-provider".into();
+        assert!(correlate_native_turn(
+            &turn,
+            &wrong_evidence,
+            wrong_evidence.native_turn_id.as_ref()
+        )
+        .is_none());
         let mut mismatched = current;
         mismatched.transcript_session_id = Some("other-session".into());
         assert!(
@@ -4900,11 +5025,6 @@ mod tests {
         turn.provider = Some("pi".into());
         let current = NativeTurnBoundary {
             provider: Some("pi".into()),
-            native_turn_id: Some(crate::agents::ProviderNativeTurnId {
-                provider: "pi".into(),
-                id: "turn".into(),
-                observed_at_unix_ms: 1_001,
-            }),
             ..Default::default()
         };
         assert!(correlate_native_turn(&turn, &current, current.native_turn_id.as_ref()).is_none());
@@ -4915,6 +5035,32 @@ mod tests {
             ..Default::default()
         };
         assert!(correlate_native_turn(&turn, &missing, None).is_none());
+    }
+
+    /// Runs real socket correlation against evidence folded by a test adapter.
+    pub(crate) fn assert_adapter_native_turn_correlation(
+        evidence: Option<&crate::agents::ProviderNativeTurnId>,
+        expected: Option<&str>,
+    ) {
+        let mut turn = pending_agent_turn();
+        turn.provider = Some("test-native".into());
+        turn.prompted_at_unix_ms = 1_000;
+        turn.provider_shell_pid = Some(42);
+        turn.provider_session_id = Some("provider-session".into());
+        turn.transcript_session_id = Some("transcript-session".into());
+        let current = NativeTurnBoundary {
+            provider: turn.provider.clone(),
+            provider_shell_pid: turn.provider_shell_pid,
+            provider_session_id: turn.provider_session_id.clone(),
+            transcript_session_id: turn.transcript_session_id.clone(),
+            native_turn_id: evidence.cloned(),
+        };
+        assert_eq!(
+            correlate_native_turn(&turn, &current, evidence)
+                .as_ref()
+                .map(|native| native.id.as_str()),
+            expected
+        );
     }
 
     fn send_socket_request_for_tests(
@@ -5076,6 +5222,146 @@ mod tests {
 
         cleanup_socket(&socket_path);
         let _ = std::fs::remove_dir_all(runtime_dir);
+    }
+
+    fn small_socket_send_buffer(stream: &UnixStream) {
+        use std::os::fd::AsRawFd;
+        let bytes: libc::c_int = 4096;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    std::ptr::from_ref(&bytes).cast(),
+                    std::mem::size_of_val(&bytes) as libc::socklen_t,
+                )
+            },
+            0
+        );
+    }
+
+    #[test]
+    fn socket_response_delivery_total_deadline_survives_trickle_reads() {
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        small_socket_send_buffer(&server);
+        client.set_nonblocking(true).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = super::write_json_response_with_timeout(
+                &mut server,
+                SocketResponse::ok_with_data(serde_json::json!({"text": "x".repeat(1024 * 1024)})),
+                Duration::from_millis(150),
+            );
+            done_tx.send(result).unwrap();
+        });
+        let started = Instant::now();
+        let mut read = 0;
+        let result = loop {
+            match done_rx.try_recv() {
+                Ok(result) => break result,
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(error) => panic!("worker disappeared: {error}"),
+            }
+            assert!(started.elapsed() < Duration::from_secs(2));
+            let mut bytes = [0; 1024];
+            match client.read(&mut bytes) {
+                Ok(count) => read += count,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("trickle read failed: {error}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(read > 0, "client must make partial progress");
+        assert!(matches!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn socket_connection_stalled_mutation_delivery_terminates_without_cancellation() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        small_socket_send_buffer(&server);
+        let active = Arc::new(Mutex::new(0));
+        let permit = super::SocketConnectionPermit::acquire(&active, 1).unwrap();
+        let (tx, mut rx) = tokio_mpsc::channel(1);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = super::spawn_socket_connection_worker(permit, move || {
+            handle_socket_connection(
+                server,
+                tx,
+                crate::history::HistoryReader::disabled(),
+                Duration::from_secs(1),
+                Duration::from_millis(20),
+            );
+            done_tx.send(()).unwrap();
+        })
+        .unwrap();
+        client
+            .write_all(br#"{"action":"agent-workspace","branch":"feature/test"}"#)
+            .unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let (message, response_tx) = rx.blocking_recv().unwrap();
+        assert!(matches!(message, SocketMessage::AgentWorkspace { .. }));
+        // Completion is deliberately later than the read-only response budget.
+        std::thread::sleep(Duration::from_millis(75));
+        response_tx
+            .send(SocketResponse::ok_with_data(
+                serde_json::json!({"text": "x".repeat(1024 * 1024)}),
+            ))
+            .unwrap();
+        assert_eq!(*active.lock().unwrap(), 1);
+        assert!(super::SocketConnectionPermit::acquire(&active, 1).is_none());
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stalled delivery must terminate");
+        worker.join().unwrap();
+        assert_eq!(*active.lock().unwrap(), 0);
+        assert!(super::SocketConnectionPermit::acquire(&active, 1).is_some());
+    }
+
+    #[test]
+    fn socket_connection_permits_bound_workers_and_recover_on_exit_and_panic() {
+        let active = Arc::new(Mutex::new(0));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let mut workers = Vec::new();
+        let mut releases = Vec::new();
+        for _ in 0..3 {
+            let permit = super::SocketConnectionPermit::acquire(&active, 3).unwrap();
+            let ready_tx = ready_tx.clone();
+            let (release_tx, release_rx) = mpsc::channel();
+            workers.push(
+                super::spawn_socket_connection_worker(permit, move || {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+                .unwrap(),
+            );
+            releases.push(release_tx);
+        }
+        for _ in 0..3 {
+            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        assert_eq!(*active.lock().unwrap(), 3);
+        assert!(super::SocketConnectionPermit::acquire(&active, 3).is_none());
+        releases.remove(0).send(()).unwrap();
+        workers.remove(0).join().unwrap();
+        assert_eq!(*active.lock().unwrap(), 2);
+        let permit = super::SocketConnectionPermit::acquire(&active, 3).unwrap();
+        let panicking =
+            super::spawn_socket_connection_worker(permit, || panic!("test connection failure"))
+                .unwrap();
+        assert!(panicking.join().is_err());
+        assert_eq!(*active.lock().unwrap(), 2);
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(*active.lock().unwrap(), 0);
     }
 
     #[test]
@@ -5587,6 +5873,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 };
                 assert!(query.contains(r#""ok":true"#));
+                assert_socket_event_actions(&state, &["agent-workspace"]);
                 assert!(
                     heartbeat.get() > 0,
                     "GLib heartbeat should run during Git work"
@@ -5655,10 +5942,202 @@ mod tests {
                 listener_thread
                     .join()
                     .expect("bounded test socket listener should finish");
+                assert_socket_event_actions(&state, &["agent-workspace"]);
                 cleanup_socket(&socket_path);
                 let _ = std::fs::remove_dir_all(socket_dir);
             })
             .expect("test context should become thread-default");
+    }
+
+    /// Scanner that parks until the test releases it, standing in for a cold
+    /// provider walk of a large session store.
+    struct GatedAgentSessionScanner {
+        started: Arc<AtomicBool>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl crate::agent_sessions::AgentSessionScanner for GatedAgentSessionScanner {
+        fn scan(&self) -> crate::agent_sessions::AgentSessionDiscovery {
+            self.started.store(true, Ordering::SeqCst);
+            let _ = self
+                .release
+                .lock()
+                .expect("gate lock should work")
+                .recv_timeout(Duration::from_secs(5));
+            crate::agent_sessions::AgentSessionDiscovery {
+                providers: vec![crate::agent_sessions::AgentSessionProviderStatus {
+                    name: "codex".to_string(),
+                    ok: true,
+                    history_available: true,
+                    warning: None,
+                    error: None,
+                    session_count: 1,
+                }],
+                sessions: vec![crate::agent_sessions::AgentSessionRecord {
+                    agent: "codex".to_string(),
+                    session_id: "session-cold".to_string(),
+                    title: "Cold scan".to_string(),
+                    cwd: "/repo".to_string(),
+                    host: None,
+                    repo_root: Some("/repo".to_string()),
+                    started_at_unix_ms: Some(1),
+                    updated_at_unix_ms: 2,
+                    last_user_message_at_unix_ms: None,
+                    status: "recent".to_string(),
+                    live_binding: None,
+                    resume_command: Some("codex resume session-cold".to_string()),
+                    resume_unavailable_reason: None,
+                }],
+                remote_hosts: Vec::new(),
+            }
+        }
+    }
+
+    fn set_stub_codex_running(state: &Rc<RefCell<AppState>>, running: bool) {
+        let mut st = state.borrow_mut();
+        let tab = &mut st.workspaces[0].tabs[0];
+        tab.agent_running = running;
+        tab.agent_name = running.then(|| "codex".to_string());
+        tab.agent_session_id = running.then(|| "session-cold".to_string());
+    }
+
+    /// Dispatch `query-agent-sessions` against a parked cold scan, assert the
+    /// main context stays responsive, flip the pane's agent while the scan is
+    /// parked, then return the reply and the inline projection of the state as
+    /// it is after the flip.
+    fn run_gated_agent_sessions_query(
+        schema: crate::agent_sessions::SessionSchema,
+        running_before_scan: bool,
+    ) -> (serde_json::Value, serde_json::Value) {
+        let _glib_guard = crate::glib_main_context_test_guard();
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let _acquire = context.acquire().expect("test owns the main context");
+                let state = Rc::new(RefCell::new(stub_app_state(
+                    vec![stub_workspace_with_id(
+                        11,
+                        "default",
+                        vec![stub_terminal_tab(101, "Shell", None)],
+                        101,
+                    )],
+                    11,
+                )));
+                set_stub_codex_running(&state, running_before_scan);
+                let started = Arc::new(AtomicBool::new(false));
+                let (release_tx, release_rx) = mpsc::channel();
+                let catalog = Arc::new(crate::agent_sessions::AgentSessionCatalog::with_scanner(
+                    Arc::new(GatedAgentSessionScanner {
+                        started: started.clone(),
+                        release: Mutex::new(release_rx),
+                    }),
+                ));
+
+                let (response_tx, response_rx) = mpsc::channel();
+                dispatch_query_agent_sessions_socket(&state, catalog.clone(), schema, response_tx);
+
+                let heartbeat = Rc::new(Cell::new(0));
+                let heartbeat_for_source = heartbeat.clone();
+                context.spawn_local(async move {
+                    loop {
+                        glib::timeout_future(Duration::from_millis(1)).await;
+                        heartbeat_for_source.set(heartbeat_for_source.get() + 1);
+                    }
+                });
+
+                // The dispatch returned while the scan is still parked, and
+                // the main context keeps serving sources during the cold scan.
+                let start_deadline = Instant::now() + Duration::from_secs(2);
+                while !started.load(Ordering::SeqCst) || heartbeat.get() < 3 {
+                    assert!(
+                        Instant::now() < start_deadline,
+                        "main context stalled during the cold agent-session scan"
+                    );
+                    context.iteration(false);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(
+                    response_rx.try_recv().is_err(),
+                    "reply must wait for the off-thread scan"
+                );
+
+                // The pane's agent starts or exits while discovery is blocked.
+                set_stub_codex_running(&state, !running_before_scan);
+
+                release_tx.send(()).expect("scanner should be waiting");
+                let reply_deadline = Instant::now() + Duration::from_secs(5);
+                let response = loop {
+                    if let Ok(response) = response_rx.try_recv() {
+                        break response;
+                    }
+                    assert!(
+                        Instant::now() < reply_deadline,
+                        "query-agent-sessions reply did not arrive after the scan"
+                    );
+                    context.iteration(false);
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                assert!(response.ok, "reply should succeed: {:?}", response.error);
+
+                // Same inputs through the former inline path, read from the
+                // post-change state: the cache now holds the discovery, so the
+                // synchronous snapshot is warm. Only the wall-clock generation
+                // stamp may differ.
+                let hostname =
+                    std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+                let live = crate::agent_sessions::build_live_session_evidence(
+                    &state.borrow(),
+                    hostname.trim(),
+                );
+                let mut inline = crate::agent_sessions::snapshot_value_with_live(
+                    catalog.snapshot_blocking(crate::agent_sessions::build_live_agent_bindings(
+                        &state.borrow(),
+                    )),
+                    schema,
+                    Some(&live),
+                )
+                .expect("inline snapshot should serialize");
+                let mut replied = response.data.expect("reply should carry data");
+                for value in [&mut inline, &mut replied] {
+                    value["generated_at_unix_ms"] = serde_json::json!(0);
+                }
+                (replied, inline)
+            })
+            .expect("test context should become thread-default")
+    }
+
+    #[test]
+    fn query_agent_sessions_v1_reports_pane_closed_during_scan_as_recent() {
+        let (replied, inline) =
+            run_gated_agent_sessions_query(crate::agent_sessions::SessionSchema::V1, true);
+        assert_eq!(replied["sessions"][0]["session_id"], "session-cold");
+        assert_eq!(replied["sessions"][0]["status"], "recent");
+        assert!(replied["sessions"][0]["live_binding"].is_null());
+        assert_eq!(replied, inline);
+    }
+
+    #[test]
+    fn query_agent_sessions_v1_reports_pane_started_during_scan_as_active() {
+        let (replied, inline) =
+            run_gated_agent_sessions_query(crate::agent_sessions::SessionSchema::V1, false);
+        assert_eq!(replied["sessions"][0]["status"], "active");
+        assert_eq!(replied["sessions"][0]["live_binding"]["tab_id"], 101);
+        assert_eq!(replied, inline);
+    }
+
+    #[test]
+    fn query_agent_sessions_v2_matches_projection_of_state_after_scan() {
+        // v2 evidence needs a fresh runtime probe over real pane leaves, which
+        // stub panes cannot carry; the reply must still equal the inline
+        // projection of the post-change state.
+        for running_before_scan in [true, false] {
+            let (replied, inline) = run_gated_agent_sessions_query(
+                crate::agent_sessions::SessionSchema::V2,
+                running_before_scan,
+            );
+            assert_eq!(replied["schema"], "agent.sessions.v2");
+            assert_eq!(replied, inline);
+        }
     }
 
     #[test]
@@ -5757,7 +6236,7 @@ mod tests {
     }
 
     fn run_git(cwd: &Path, args: &[&str]) {
-        let output = Command::new("git")
+        let output = crate::child_process::command("git")
             .args(args)
             .current_dir(cwd)
             .output()
@@ -5852,6 +6331,7 @@ mod tests {
             repo_root: Some("/tmp/repo".to_string()),
             is_worktree: true,
             working_tree_path: Some("/tmp/repo-feature".to_string()),
+            missing_repo_path: None,
             branch_name: Some("feature/reuse".to_string()),
             linked_issue: None,
             env_vars: HashMap::new(),
@@ -5945,7 +6425,7 @@ mod tests {
     impl Drop for TempWorktree {
         fn drop(&mut self) {
             let _ = crate::git::remove_worktree_from_repo(Some(&self.repo_root), &self.path);
-            let _ = Command::new("git")
+            let _ = crate::child_process::command("git")
                 .args(["branch", "-D", &self.branch])
                 .current_dir(&self.repo_root)
                 .output();
@@ -6225,19 +6705,321 @@ mod tests {
         );
         let state = Rc::new(RefCell::new(stub_app_state(vec![workspace], 11)));
 
-        record_socket_message_event(&state, &SocketMessage::QueryState);
         record_socket_message_event(
             &state,
-            &SocketMessage::QueryEvents {
+            socket_message_event_action(&SocketMessage::QueryState),
+        );
+        record_socket_message_event(
+            &state,
+            socket_message_event_action(&SocketMessage::QueryEvents {
                 since_seq: Some(1),
                 limit: Some(10),
-            },
+            }),
         );
-        record_socket_message_event(&state, &SocketMessage::ListTabs);
+        record_socket_message_event(
+            &state,
+            socket_message_event_action(&SocketMessage::ListTabs),
+        );
+        for raw in [
+            r#"{"action":"query-history"}"#,
+            r#"{"action":"query-agent-sessions"}"#,
+        ] {
+            let msg = serde_json::from_str::<SocketMessage>(raw).unwrap();
+            record_socket_message_event(&state, socket_message_event_action(&msg));
+        }
 
         let st = state.borrow();
         assert_eq!(st.event_store.len(), 0);
         assert_eq!(st.event_store.next_seq(), 1);
+    }
+
+    fn assert_socket_event_actions(state: &Rc<RefCell<AppState>>, expected: &[&str]) {
+        let response = handle_query_events(state, None, None);
+        let data = response.data.unwrap();
+        let events = data["events"].as_array().unwrap();
+        assert_eq!(events.len(), expected.len(), "{data}");
+        for (index, (event, action)) in events.iter().zip(expected).enumerate() {
+            assert_eq!(event["seq"], serde_json::json!(index + 1));
+            assert_eq!(event["event_type"], "socket_message_received");
+            assert_eq!(event["payload"], serde_json::json!({"action": action}));
+        }
+        assert_eq!(
+            state.borrow().event_store.next_seq(),
+            expected.len() as u64 + 1
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a display; run with xvfb-run and --include-ignored"]
+    fn socket_event_recording_gtk_dispatch_paths_and_timeout() {
+        let _glib_guard = crate::glib_main_context_test_guard();
+        gtk::init().expect("GTK dispatcher event test requires a display (use xvfb-run)");
+        let term_stack = gtk::Stack::new();
+        let tab_list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let window = adw::ApplicationWindow::builder().build();
+        let dispatch =
+            SocketDispatchContext::gtk(term_stack.clone(), tab_list.clone(), window.clone());
+        // Literal wire requests exercise each recording branch before its
+        // validation failure, without spawning panes, commands, or Git work.
+        for (raw, action) in [
+            (r#"{"action":"close-tab","tab":"missing-d17"}"#, "close-tab"),
+            (
+                r#"{"action":"attach-session","session_name":"missing-d17"}"#,
+                "attach-session",
+            ),
+            (
+                r#"{"action":"close-pane","tab":"missing-d17","pane":99}"#,
+                "close-pane",
+            ),
+            (
+                r#"{"action":"prompt-agent","tab":"missing-d17","pane":99,"prompt":"synthetic prompt"}"#,
+                "prompt-agent",
+            ),
+            (
+                r#"{"action":"wait-agent-turn","turn_token":"synthetic-missing-d17"}"#,
+                "wait-agent-turn",
+            ),
+            (
+                r#"{"action":"cancel-agent-turn","turn_token":"synthetic-missing-d17"}"#,
+                "cancel-agent-turn",
+            ),
+            (
+                r#"{"action":"send-keys","tab":"missing-d17","pane":99,"keys":"synthetic keys"}"#,
+                "send-keys",
+            ),
+            (
+                r#"{"action":"resize-pane","tab":"missing-d17","pane":99,"cols":80,"rows":24}"#,
+                "resize-pane",
+            ),
+            (
+                r#"{"action":"create-tmux-tab","host":"d17-invalid-host !"}"#,
+                "create-tmux-tab",
+            ),
+            (
+                r#"{"action":"agent-workspace","branch":""}"#,
+                "agent-workspace",
+            ),
+            // Ordinary fallthrough is recorded by the direct handler once;
+            // work-context belongs to read-only but not the five skip variants.
+            (
+                r#"{"action":"work-context","tab":"missing-d17","pane":99}"#,
+                "work-context",
+            ),
+            (
+                r#"{"action":"rename-tab","tab":"missing-d17","name":"renamed"}"#,
+                "rename-tab",
+            ),
+        ] {
+            let state = Rc::new(RefCell::new(stub_app_state(vec![], 0)));
+            let (tx, rx) = mpsc::channel();
+            dispatch_socket_message(
+                &state,
+                &dispatch,
+                serde_json::from_str(raw).unwrap(),
+                tx,
+                None,
+            );
+            assert!(
+                !rx.recv_timeout(Duration::from_secs(2)).unwrap().ok,
+                "{action}"
+            );
+            assert_socket_event_actions(&state, &[action]);
+        }
+
+        for raw in [
+            r#"{"action":"query-state"}"#,
+            r#"{"action":"query-events"}"#,
+            r#"{"action":"query-history"}"#,
+            r#"{"action":"list-tabs"}"#,
+        ] {
+            let state = Rc::new(RefCell::new(stub_app_state(vec![], 0)));
+            let (tx, rx) = mpsc::channel();
+            dispatch_socket_message(
+                &state,
+                &dispatch,
+                serde_json::from_str(raw).unwrap(),
+                tx,
+                None,
+            );
+            let _response = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_socket_event_actions(&state, &[]);
+        }
+
+        // The direct producer preserves all five exclusions too. Testing the
+        // catalog query here avoids discovering operator sessions in this test.
+        for raw in [
+            r#"{"action":"query-state"}"#,
+            r#"{"action":"query-events"}"#,
+            r#"{"action":"query-history"}"#,
+            r#"{"action":"query-agent-sessions"}"#,
+            r#"{"action":"list-tabs"}"#,
+        ] {
+            let state = Rc::new(RefCell::new(stub_app_state(vec![], 0)));
+            let _response = super::handle_socket_message(
+                &state,
+                &term_stack,
+                &tab_list,
+                &window,
+                serde_json::from_str(raw).unwrap(),
+            );
+            assert_socket_event_actions(&state, &[]);
+        }
+
+        let state = Rc::new(RefCell::new(stub_app_state(vec![], 0)));
+        let response = super::handle_socket_message(
+            &state,
+            &term_stack,
+            &tab_list,
+            &window,
+            serde_json::from_str(r#"{"action":"rename-tab","tab":"missing-d17","name":"renamed"}"#)
+                .unwrap(),
+        );
+        assert!(!response.ok);
+        assert_socket_event_actions(&state, &["rename-tab"]);
+
+        // A lost reply does not cancel an already-dispatched mutation or make
+        // retries safe: the handler still applies and records exactly once.
+        let state = Rc::new(RefCell::new(stub_app_state(
+            vec![stub_workspace_with_id(11, "original", vec![], 0)],
+            11,
+        )));
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        dispatch_socket_message(
+            &state,
+            &dispatch,
+            serde_json::from_str(
+                r#"{"action":"rename-workspace","workspace":"11","name":"applied"}"#,
+            )
+            .unwrap(),
+            tx,
+            None,
+        );
+        assert_eq!(state.borrow().workspaces[0].name, "applied");
+        let data = handle_query_events(&state, None, None).data.unwrap();
+        let events = data["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["seq"], 1);
+        assert_eq!(events[0]["event_type"], "socket_message_received");
+        assert_eq!(
+            events[0]["payload"],
+            serde_json::json!({"action":"rename-workspace"})
+        );
+        assert_eq!(events[1]["seq"], 2);
+        assert_eq!(events[1]["event_type"], "workspace_renamed");
+        assert_eq!(
+            events[1]["payload"],
+            serde_json::json!({"name":"applied", "workspace_id":11})
+        );
+        assert_eq!(state.borrow().event_store.next_seq(), 3);
+
+        for (raw, expected) in [
+            (
+                r#"{"action":"rename-tab","tab":"missing-d17","name":"renamed"}"#,
+                &[][..],
+            ),
+            (r#"{"action":"agent-workspace","branch":""}"#, &[][..]),
+            // Specialized recording already precedes its own apply guard.
+            (
+                r#"{"action":"send-keys","tab":"missing-d17","pane":99,"keys":"synthetic keys"}"#,
+                &["send-keys"][..],
+            ),
+        ] {
+            let state = Rc::new(RefCell::new(stub_app_state(vec![], 0)));
+            let (tx, rx) = mpsc::channel();
+            dispatch_socket_message(
+                &state,
+                &dispatch,
+                serde_json::from_str(raw).unwrap(),
+                tx,
+                Some(crate::http::HttpControlRequestGuard::cancelled_for_tests()),
+            );
+            let response = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(!response.ok);
+            if expected.is_empty() {
+                assert_eq!(
+                    response.error.as_deref(),
+                    Some("HTTP control request timed out")
+                );
+            }
+            assert_socket_event_actions(&state, expected);
+        }
+    }
+
+    #[test]
+    fn socket_event_recording_headless_and_direct_workspace_paths() {
+        let worker = crate::tmux::TmuxWorker::with_adapter(
+            std::sync::Arc::new(ImmediateSuccessfulTmuxAdapter),
+            1,
+            8,
+        );
+        let dispatch = SocketDispatchContext::headless(
+            worker,
+            crate::config::TmuxCloseBehavior::Close,
+            Rc::new(Cell::new(0)),
+            None,
+        );
+        for (raw, expected) in [
+            (
+                r#"{"action":"close-tab","tab":"missing-d17"}"#,
+                &["close-tab"][..],
+            ),
+            (
+                r#"{"action":"attach-session","session_name":"missing-d17"}"#,
+                &[][..],
+            ),
+            (
+                r#"{"action":"work-context","tab":"missing-d17","pane":99}"#,
+                &[][..],
+            ),
+            (r#"{"action":"query-state"}"#, &[][..]),
+        ] {
+            let state = Rc::new(RefCell::new(stub_app_state(vec![], 0)));
+            let (tx, rx) = mpsc::channel();
+            dispatch_socket_message(
+                &state,
+                &dispatch,
+                serde_json::from_str(raw).unwrap(),
+                tx,
+                None,
+            );
+            let _response = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_socket_event_actions(&state, expected);
+        }
+
+        let state = Rc::new(RefCell::new(stub_app_state(vec![], 0)));
+        let (tx, rx) = mpsc::channel();
+        let result = route_agent_workspace_socket_message(
+            &state,
+            None,
+            None,
+            None,
+            serde_json::from_str(r#"{"action":"agent-workspace","branch":""}"#).unwrap(),
+            &tx,
+        );
+        assert!(result.is_none());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .error
+                .as_deref(),
+            Some("branch is required")
+        );
+        assert_socket_event_actions(&state, &["agent-workspace"]);
+        let fallback = route_agent_workspace_socket_message(
+            &state,
+            None,
+            None,
+            None,
+            serde_json::from_str(r#"{"action":"rename-tab","tab":"original","name":"unchanged"}"#)
+                .unwrap(),
+            &tx,
+        )
+        .unwrap();
+        assert!(
+            matches!(fallback, SocketMessage::RenameTab { tab, name } if tab == "original" && name == "unchanged")
+        );
+        assert_socket_event_actions(&state, &["agent-workspace"]);
     }
 
     #[test]
@@ -6952,6 +7734,108 @@ mod tests {
     }
 
     #[test]
+    fn socket_agent_status_preserves_every_activity_input_form() {
+        for (wire, expected) in [
+            ("idle", AgentActivityState::Idle),
+            ("running", AgentActivityState::Running),
+            ("waiting-input", AgentActivityState::WaitingInput),
+            ("waiting", AgentActivityState::WaitingInput),
+            ("needs-input", AgentActivityState::WaitingInput),
+            ("errored", AgentActivityState::Errored),
+            ("error", AgentActivityState::Errored),
+            ("done", AgentActivityState::Done),
+        ] {
+            let message: SocketMessage = serde_json::from_value(serde_json::json!({
+                "action": "agent-status", "state": wire,
+            }))
+            .unwrap();
+            let SocketMessage::AgentStatus { state, .. } = message else {
+                panic!("expected agent-status");
+            };
+            assert_eq!(state, expected);
+        }
+        for wire in [
+            "working",
+            "waiting_input",
+            "Running",
+            " running ",
+            "thinking",
+            "",
+        ] {
+            assert!(serde_json::from_value::<SocketMessage>(serde_json::json!({
+                "action": "agent-status", "state": wire,
+            }))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn socket_activity_event_producer_pins_every_state() {
+        for (state, wire) in [
+            (AgentActivityState::Idle, "idle"),
+            (AgentActivityState::Running, "running"),
+            (AgentActivityState::WaitingInput, "waiting-input"),
+            (AgentActivityState::Errored, "errored"),
+            (AgentActivityState::Done, "done"),
+        ] {
+            for source in [None, Some("codex")] {
+                assert_eq!(
+                    super::socket_agent_activity_event_payload(3, "editor", 7, state, source),
+                    serde_json::json!({
+                        "tab_id": 3, "tab_name": "editor", "pane_id": 7,
+                        "state": wire, "source": source,
+                    }),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pane_agent_state_label_producer_pins_every_state() {
+        let mut state = AppState::new();
+        let workspace_id = state.active_workspace;
+        let (tab_id, pane_id) = crate::seed_headless_terminal_tab(
+            &mut state,
+            workspace_id,
+            "editor",
+            crate::HeadlessPaneSeed::default(),
+        )
+        .unwrap();
+        assert_eq!(super::pane_agent_state_label(&state, tab_id, pane_id), None);
+        for (activity_state, wire) in [
+            (AgentActivityState::Idle, "idle"),
+            (AgentActivityState::Running, "running"),
+            (AgentActivityState::WaitingInput, "waiting-input"),
+            (AgentActivityState::Errored, "errored"),
+            (AgentActivityState::Done, "done"),
+        ] {
+            state
+                .find_tab_mut(tab_id)
+                .unwrap()
+                .pane_agent_activity
+                .insert(
+                    pane_id,
+                    AgentActivity {
+                        state: activity_state,
+                        text: "test".into(),
+                        source: None,
+                        origin: crate::workspace::AgentActivityOrigin::Socket,
+                        updated_at: std::time::Instant::now(),
+                        observed_at_unix_ms: 1,
+                    },
+                );
+            assert_eq!(
+                super::pane_agent_state_label(&state, tab_id, pane_id).as_deref(),
+                Some(wire)
+            );
+            assert_eq!(
+                super::pane_agent_state_label(&state, tab_id, pane_id + 1),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn socket_message_deserializes_waiting_input_agent_status() {
         let raw =
             r#"{"action":"agent-status","state":"waiting-input","text":"Waiting for user input"}"#;
@@ -7643,6 +8527,134 @@ mod tests {
             .borrow()
             .dashboard_poll_tracker
             .result_is_current(&poll_context, &crate::tmux::TmuxTarget::Local));
+    }
+
+    #[test]
+    #[ignore = "requires an owned display; run exact test with xvfb-run and --ignored"]
+    fn strip_prepared_tmux_backings_preserves_exact_live_and_headless_identities() {
+        let _glib_guard = crate::glib_main_context_test_guard();
+        gtk::init().expect("backing cleanup test requires an owned display (use xvfb-run)");
+        let state = Rc::new(RefCell::new(AppState::new()));
+        let workspace_id = state.borrow().active_workspace;
+        let (tab_id, pane_id) = crate::seed_headless_terminal_tab(
+            &mut state.borrow_mut(),
+            workspace_id,
+            "cleanup-fixture",
+            crate::HeadlessPaneSeed::default(),
+        )
+        .expect("fixture tab");
+        let (other_tab_id, other_pane_id) = crate::seed_headless_terminal_tab(
+            &mut state.borrow_mut(),
+            workspace_id,
+            "other-fixture",
+            crate::HeadlessPaneSeed::default(),
+        )
+        .expect("other fixture tab");
+        let prepared = crate::pane::TmuxBacking {
+            session_name: "same-name".into(),
+            target: crate::tmux::TmuxTarget::Local,
+            expected_generation: Some(crate::session::SavedTmuxIdentity {
+                session_id: "$1".into(),
+                session_created: 1,
+                continuity_id: "original".into(),
+            }),
+            pane_info: crate::probe::ProbeSnapshot::default(),
+        };
+        *state.borrow_mut().find_tab_mut(tab_id).unwrap().panes =
+            PaneNode::Leaf(crate::pane::PaneLeaf {
+                pane_id,
+                work_origin: crate::pane::new_pane_work_origin(),
+                container: gtk::Box::new(gtk::Orientation::Vertical, 0),
+                terminal: vte::Terminal::new(),
+                shell_pid: None,
+                was_busy: false,
+                launch_command: None,
+                output_tracker: Rc::new(Cell::new(None)),
+                tmux_backing: None,
+                restored_tmux: None,
+                restore_unavailable_reason: None,
+                location_state: crate::pane::PaneLocationState::default(),
+                location_generation: 0,
+                process_state: crate::pane::PaneProcessState::default(),
+                current_task: None,
+                restored_agent_session: None,
+                restored_spawn_kind: None,
+                agent_resume: None,
+                command_marks: Vec::new(),
+                broker: None,
+            });
+        let mut different_target = prepared.clone();
+        different_target.target = crate::tmux::TmuxTarget::Remote {
+            ssh_target: "fixture.invalid".into(),
+        };
+        let mut replacement = prepared.clone();
+        replacement
+            .expected_generation
+            .as_mut()
+            .unwrap()
+            .continuity_id = "replacement".into();
+        for (candidate, should_strip) in [
+            (prepared.clone(), true),
+            (different_target, false),
+            (replacement, false),
+        ] {
+            {
+                let mut st = state.borrow_mut();
+                let leaves = st.find_tab_mut(tab_id).unwrap().panes.leaves_mut();
+                assert_eq!(leaves.len(), 1, "the actual live loop must visit a leaf");
+                leaves.into_iter().next().unwrap().tmux_backing = Some(candidate.clone());
+                st.headless_panes
+                    .get_mut(&(tab_id, pane_id))
+                    .unwrap()
+                    .tmux_backing = Some(candidate.clone());
+                st.headless_panes
+                    .get_mut(&(other_tab_id, other_pane_id))
+                    .unwrap()
+                    .tmux_backing = Some(prepared.clone());
+                assert!(st
+                    .find_tab(tab_id)
+                    .unwrap()
+                    .1
+                    .panes
+                    .first_leaf()
+                    .unwrap()
+                    .tmux_backing
+                    .as_ref()
+                    .unwrap()
+                    .same_execution_target(&candidate));
+                assert!(st
+                    .headless_pane(tab_id, pane_id)
+                    .unwrap()
+                    .tmux_backing
+                    .as_ref()
+                    .unwrap()
+                    .same_execution_target(&candidate));
+            }
+            super::strip_prepared_tmux_backings(&state, tab_id, std::slice::from_ref(&prepared));
+            let st = state.borrow();
+            for actual in [
+                &st.find_tab(tab_id)
+                    .unwrap()
+                    .1
+                    .panes
+                    .first_leaf()
+                    .unwrap()
+                    .tmux_backing,
+                &st.headless_pane(tab_id, pane_id).unwrap().tmux_backing,
+            ] {
+                assert_eq!(actual.is_none(), should_strip);
+                if !should_strip {
+                    assert!(actual.as_ref().unwrap().same_execution_target(&candidate));
+                }
+            }
+            assert!(st
+                .headless_pane(other_tab_id, other_pane_id)
+                .unwrap()
+                .tmux_backing
+                .as_ref()
+                .unwrap()
+                .same_execution_target(&prepared));
+        }
     }
 
     struct ImmediateSuccessfulTmuxAdapter;

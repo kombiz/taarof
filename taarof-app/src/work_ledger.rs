@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -562,15 +564,28 @@ pub fn project_work_stream(
     filter: &WorkStreamFilter,
     metadata: &HashMap<String, WorkStreamPaneMeta>,
 ) -> WorkStreamProjection {
+    project_work_stream_from_records(records, palette, filter, metadata)
+}
+
+pub fn project_work_stream_from_records<'a>(
+    records: impl IntoIterator<Item = &'a WorkRecord>,
+    palette: &mut WorkStreamPalette,
+    filter: &WorkStreamFilter,
+    metadata: &HashMap<String, WorkStreamPaneMeta>,
+) -> WorkStreamProjection {
+    let mut ordered = records.into_iter().collect::<Vec<_>>();
     let mut visible_origins = metadata
         .iter()
         .filter(|(_, meta)| meta.origin_state != WorkStreamOriginState::Historical)
         .collect::<Vec<_>>();
     visible_origins.sort_by_key(|(_, meta)| meta.display_order);
     palette.observe_origins(visible_origins.iter().map(|(origin, _)| origin.as_str()));
-    palette.observe(records);
-    let mut ordered = records.to_vec();
     ordered.sort_by_key(|record| record.seq);
+    palette.observe_origins(
+        ordered
+            .iter()
+            .map(|record| record.identity.pane_origin.as_str()),
+    );
 
     let mut latest = HashMap::<String, WorkIdentity>::new();
     for record in &ordered {
@@ -658,7 +673,7 @@ pub fn project_work_stream(
             WorkStreamEntry {
                 marker: palette.marker(&origin).unwrap_or_else(|| "P?".to_string()),
                 color_slot: palette.color_slot(&origin),
-                record,
+                record: record.clone(),
             }
         })
         .collect();
@@ -910,6 +925,25 @@ struct PersistenceWorker {
     join: Option<std::thread::JoinHandle<()>>,
 }
 
+type SnapshotWriter = dyn Fn(&Path, &str) -> io::Result<()> + Send;
+
+/// Result of the once-only shutdown barrier. Anything other than `Durable`,
+/// `AlreadyShutDown`, or `Unavailable` means the newest snapshot may be lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LedgerShutdown {
+    Durable,
+    AlreadyShutDown,
+    Unavailable,
+    Failed(String),
+    TimedOut,
+}
+
+impl LedgerShutdown {
+    pub fn is_incomplete(&self) -> bool {
+        matches!(self, Self::Failed(_) | Self::TimedOut)
+    }
+}
+
 #[derive(Default)]
 struct PersistenceStats {
     snapshot_requests: AtomicUsize,
@@ -920,6 +954,7 @@ struct PersistenceStats {
 
 fn drain_latest_snapshot(
     path: &Path,
+    write: &SnapshotWriter,
     latest: &Mutex<Option<PersistedLedger>>,
     wake_pending: &AtomicBool,
     stats: &PersistenceStats,
@@ -935,7 +970,7 @@ fn drain_latest_snapshot(
                 *thread = Some(std::thread::current().id());
             }
             let write_result = match serde_json::to_string_pretty(&snapshot) {
-                Ok(json) => match write_atomically(path, &json) {
+                Ok(json) => match write(path, &json) {
                     Ok(()) => {
                         stats.writes.fetch_add(1, Ordering::Relaxed);
                         Ok(())
@@ -965,6 +1000,10 @@ fn drain_latest_snapshot(
 
 impl PersistenceWorker {
     fn start(path: PathBuf) -> io::Result<Self> {
+        Self::start_with_writer(path, Box::new(write_atomically))
+    }
+
+    fn start_with_writer(path: PathBuf, write: Box<SnapshotWriter>) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(None));
         let wake_pending = Arc::new(AtomicBool::new(false));
@@ -981,6 +1020,7 @@ impl PersistenceWorker {
                         PersistCommand::Wake => {
                             let (attempted, result) = drain_latest_snapshot(
                                 &path,
+                                write.as_ref(),
                                 &thread_latest,
                                 &thread_wake_pending,
                                 &thread_stats,
@@ -992,6 +1032,7 @@ impl PersistenceWorker {
                         PersistCommand::Flush(done) => {
                             let (attempted, result) = drain_latest_snapshot(
                                 &path,
+                                write.as_ref(),
                                 &thread_latest,
                                 &thread_wake_pending,
                                 &thread_stats,
@@ -999,15 +1040,15 @@ impl PersistenceWorker {
                             if attempted {
                                 last_write_error = result.err().map(|error| error.to_string());
                             }
-                            let acknowledged = last_write_error.as_ref().map_or_else(
-                                || Ok(()),
-                                |error| Err(io::Error::other(error.clone())),
-                            );
+                            let acknowledged = last_write_error
+                                .as_ref()
+                                .map_or(Ok(()), |error| Err(io::Error::other(error.clone())));
                             let _ = done.send(acknowledged);
                         }
                         PersistCommand::Shutdown => {
                             let _ = drain_latest_snapshot(
                                 &path,
+                                write.as_ref(),
                                 &thread_latest,
                                 &thread_wake_pending,
                                 &thread_stats,
@@ -1042,6 +1083,15 @@ impl PersistenceWorker {
             self.wake_pending.store(false, Ordering::Release);
         }
     }
+
+    /// Ask the writer to exit after draining, without joining it. Shutdown
+    /// must stay bounded, so a writer stuck in IO is abandoned to process exit.
+    fn detach(mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(PersistCommand::Shutdown);
+        }
+        drop(self.join.take());
+    }
 }
 
 impl Drop for PersistenceWorker {
@@ -1074,6 +1124,7 @@ pub struct WorkLedger {
     persistence_batch_depth: usize,
     persistence_dirty: bool,
     persistence: Option<PersistenceWorker>,
+    persistence_shut_down: bool,
     history_sink: Option<crate::history::HistoryHandle>,
 }
 
@@ -1122,6 +1173,7 @@ impl WorkLedger {
             persistence_batch_depth: 0,
             persistence_dirty: false,
             persistence,
+            persistence_shut_down: false,
             history_sink: None,
         }
     }
@@ -1304,6 +1356,18 @@ impl WorkLedger {
         Self::load_or_empty(session.to_string(), path, capacity, max_age_ms)
     }
 
+    /// Test seam: persist through `write` instead of the atomic file writer so
+    /// tests can latch, block, or fail the writer thread deterministically.
+    #[cfg(test)]
+    pub(crate) fn with_test_writer<W>(session: &str, path: PathBuf, write: W) -> Self
+    where
+        W: Fn(&Path, &str) -> io::Result<()> + Send + 'static,
+    {
+        Self::load_or_empty_with_start(session.to_string(), path, 10, u64::MAX, |path| {
+            PersistenceWorker::start_with_writer(path, Box::new(write))
+        })
+    }
+
     pub fn append(&mut self, draft: WorkDraft) -> Option<WorkRecord> {
         self.append_at_with_history(crate::events::unix_time_ms(), draft, true)
     }
@@ -1357,7 +1421,7 @@ impl WorkLedger {
         draft: WorkDraft,
         record_history: bool,
     ) -> Option<WorkRecord> {
-        if self.next_seq >= MAX_SAFE_NEXT_SEQ {
+        if self.persistence_shut_down || self.next_seq >= MAX_SAFE_NEXT_SEQ {
             return None;
         }
         let draft = sanitize_work_draft(draft)?;
@@ -1457,6 +1521,9 @@ impl WorkLedger {
     /// periodic work probe calls this on the main thread; persistence remains
     /// queued to the background writer and performs no GTK-thread disk IO.
     pub fn prune_at(&mut self, now: u64) -> bool {
+        if self.persistence_shut_down {
+            return false;
+        }
         let changed = self.prune(now);
         if changed {
             self.schedule_persist();
@@ -1465,6 +1532,9 @@ impl WorkLedger {
     }
 
     fn schedule_persist(&mut self) {
+        if self.persistence_shut_down {
+            return;
+        }
         if self.persistence_batch_depth > 0 {
             self.persistence_dirty = true;
             return;
@@ -1503,11 +1573,49 @@ impl WorkLedger {
         self.records.iter().cloned().collect()
     }
 
+    /// Borrow retained records in ledger order without copying their payloads.
+    pub fn iter_records(&self) -> impl DoubleEndedIterator<Item = &WorkRecord> + ExactSizeIterator {
+        self.records.iter()
+    }
+
+    // Source-input fixtures for the GTK-free sidebar producer. These expose no
+    // mutation surface in production builds and do not synthesize a projection.
+    #[cfg(test)]
+    pub(crate) fn test_record_mut(&mut self, seq: u64) -> &mut WorkRecord {
+        self.records
+            .iter_mut()
+            .find(|record| record.seq == seq)
+            .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reconciliation_mut(&mut self, seq: u64) -> &mut WorkReconciliation {
+        self.reconciliation
+            .entry(seq)
+            .or_insert_with(|| WorkReconciliation::pending("runtime", "Waiting for reconciliation"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_restore_health_mut(&mut self) -> &mut WorkLedgerRestoreHealth {
+        &mut self.restore_health
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_plan_status(&mut self, root: &str, task: &str, status: &str) {
+        self.plan_snapshots
+            .entry(root.into())
+            .or_default()
+            .insert(task.into(), (format!("Task {task}"), status.into(), true));
+    }
+
     pub fn view_preferences(&self) -> WorkStreamPreferences {
         self.view.clone()
     }
 
     pub fn set_view_preferences(&mut self, mut view: WorkStreamPreferences) {
+        if self.persistence_shut_down {
+            return;
+        }
         view.sanitize();
         if self.view != view {
             self.view = view;
@@ -1610,6 +1718,9 @@ impl WorkLedger {
     }
 
     pub fn clear_all(&mut self) -> usize {
+        if self.persistence_shut_down {
+            return 0;
+        }
         let removed = self.records.len();
         self.records.clear();
         self.reconciliation.clear();
@@ -1633,6 +1744,9 @@ impl WorkLedger {
     }
 
     pub fn clear_pane(&mut self, pane_origin: &str) -> usize {
+        if self.persistence_shut_down {
+            return 0;
+        }
         let before = self.records.len();
         let removed_seqs = self
             .records
@@ -2019,6 +2133,9 @@ impl WorkLedger {
         scope: &str,
         pr: &crate::tracking::BranchPullRequestEntry,
     ) -> Vec<(WorkKind, String)> {
+        if self.persistence_shut_down {
+            return Vec::new();
+        }
         let next = PullRequestStateSnapshot {
             state: pr.state.clone(),
             draft: pr.is_draft,
@@ -2106,7 +2223,7 @@ impl WorkLedger {
     }
 
     fn note_file_ordinal(&mut self, scope: &str, ordinal: u64) -> bool {
-        if !valid_replay_scope(scope) || ordinal == 0 {
+        if self.persistence_shut_down || !valid_replay_scope(scope) || ordinal == 0 {
             return false;
         }
         make_room_for_new_key(&mut self.last_file_ordinals, scope, MAX_REPLAY_WATERMARKS);
@@ -2124,7 +2241,7 @@ impl WorkLedger {
     }
 
     fn note_message_ordinal(&mut self, scope: &str, ordinal: u64) -> bool {
-        if !valid_replay_scope(scope) {
+        if self.persistence_shut_down || !valid_replay_scope(scope) {
             return false;
         }
         make_room_for_new_key(
@@ -2157,6 +2274,43 @@ impl WorkLedger {
             .send(PersistCommand::Flush(tx))
             .ok()?;
         Some(rx)
+    }
+
+    /// Once-only shutdown barrier. Stops accepting mutations, then waits up to
+    /// `timeout` for the writer to acknowledge the newest snapshot. The writer
+    /// is detached rather than joined, so a stuck write cannot hold the GTK
+    /// thread past the budget.
+    pub fn shutdown_persistence(&mut self, timeout: std::time::Duration) -> LedgerShutdown {
+        if self.persistence_shut_down {
+            return LedgerShutdown::AlreadyShutDown;
+        }
+        if self.persistence_batch_depth > 0 {
+            // An unbalanced batch must not strand its changes in memory.
+            self.persistence_batch_depth = 1;
+            self.end_persistence_batch();
+        }
+        self.persistence_shut_down = true;
+        let Some(barrier) = self.persistence_barrier() else {
+            return match self.persistence.take() {
+                Some(worker) => {
+                    worker.detach();
+                    LedgerShutdown::Failed("work ledger writer is not running".to_string())
+                }
+                None => LedgerShutdown::Unavailable,
+            };
+        };
+        let outcome = match barrier.recv_timeout(timeout) {
+            Ok(Ok(())) => LedgerShutdown::Durable,
+            Ok(Err(error)) => LedgerShutdown::Failed(error.to_string()),
+            Err(mpsc::RecvTimeoutError::Timeout) => LedgerShutdown::TimedOut,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                LedgerShutdown::Failed("work ledger writer exited before flushing".to_string())
+            }
+        };
+        if let Some(worker) = self.persistence.take() {
+            worker.detach();
+        }
+        outcome
     }
 
     #[cfg(test)]
@@ -2205,24 +2359,19 @@ fn storage_path_for(root: &Path, session: Option<&str>) -> PathBuf {
 }
 
 fn write_atomically(path: &Path, content: &str) -> std::io::Result<()> {
+    write_atomically_with(path, |file| file.write_all(content.as_bytes()))
+}
+
+fn write_atomically_with(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         builder.create(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    // `mode` only affects creation. A crash-left temp file may already exist
-    // with broader permissions, so tighten it before any sensitive JSON write.
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(tmp, path)
+    crate::private_atomic_file::replace_with(path, write)
 }
 
 #[derive(Clone)]
@@ -2286,10 +2435,61 @@ pub struct VerifiedPullRequestBinding {
 }
 
 pub fn collect_probe(state: &crate::AppState) -> WorkProbe {
-    let session = crate::instance::session_name().unwrap_or_else(|| "default".to_string());
     let now = crate::events::unix_time_ms();
     let refresh_pull_requests = state.work_ledger.pull_request_reconciliation_due(now);
-    let mut panes = Vec::new();
+    let panes = work_stream_runtime_identity_contexts(state)
+        .into_iter()
+        .map(|(tab, identity)| {
+            let tab_id = identity.tab_id;
+            let pane_id = identity.pane_id;
+            let binding = state.pane_task_binding(tab_id, pane_id).or_else(|| {
+                state
+                    .pending_tab_restores
+                    .get(&tab_id)
+                    .and_then(|pending| pending.saved.current_task_for_pane(pane_id))
+            });
+            PaneProbe {
+                identity,
+                activity: tab
+                    .pane_agent_activity(pane_id)
+                    .map(|activity| format!("{:?}", activity.state).to_ascii_lowercase()),
+                local_cwd: pane_probe_local_cwd(state, tab_id, pane_id),
+                binding_checkout_root: binding
+                    .and_then(|binding| binding.checkout_root.as_deref())
+                    .map(str::to_string),
+                binding_identity: binding.map(|binding| ProbeBindingIdentity {
+                    task_id: binding.task_id.clone(),
+                    title: binding.title.clone(),
+                    checkout_root: binding.checkout_root.as_deref().map(str::to_string),
+                    reporting_token: binding.reporting_token.clone(),
+                }),
+                plan_root: None,
+                plan_tasks: Vec::new(),
+                plan_loaded: false,
+            }
+        })
+        .collect();
+    let exact_pull_requests = collect_exact_pull_request_probes(state, now, refresh_pull_requests);
+    WorkProbe {
+        panes,
+        exact_pull_requests,
+    }
+}
+
+/// Current model identities, including headless/lazy panes. This deliberately
+/// does not construct plan, binding-token, activity or PR probe payloads.
+pub fn work_stream_runtime_identities(state: &crate::AppState) -> Vec<WorkIdentity> {
+    work_stream_runtime_identity_contexts(state)
+        .into_iter()
+        .map(|(_, identity)| identity)
+        .collect()
+}
+
+fn work_stream_runtime_identity_contexts(
+    state: &crate::AppState,
+) -> Vec<(&crate::Tab, WorkIdentity)> {
+    let session = crate::instance::session_name().unwrap_or_else(|| "default".to_string());
+    let mut identities = Vec::new();
     for workspace in &state.workspaces {
         for tab in &workspace.tabs {
             let mut pane_ids: Vec<u32> =
@@ -2317,12 +2517,9 @@ pub fn collect_probe(state: &crate::AppState) -> WorkProbe {
                         .get(&tab.id)
                         .and_then(|pending| pending.saved.current_task_for_pane(pane_id))
                 });
-                let activity = tab
-                    .pane_agent_activity(pane_id)
-                    .map(|activity| format!("{:?}", activity.state).to_ascii_lowercase());
-                let local_cwd = pane_probe_local_cwd(state, tab.id, pane_id);
-                panes.push(PaneProbe {
-                    identity: WorkIdentity {
+                identities.push((
+                    tab,
+                    WorkIdentity {
                         session: session.clone(),
                         workspace_origin: workspace.work_origin.clone(),
                         tab_origin: tab.work_origin.clone(),
@@ -2335,34 +2532,27 @@ pub fn collect_probe(state: &crate::AppState) -> WorkProbe {
                         task_id: binding.map(|binding| binding.task_id.clone()),
                         task_title: binding.map(|binding| binding.title.clone()),
                     },
-                    activity,
-                    local_cwd,
-                    binding_checkout_root: binding
-                        .and_then(|binding| binding.checkout_root.as_deref())
-                        .map(str::to_string),
-                    binding_identity: binding.map(|binding| ProbeBindingIdentity {
-                        task_id: binding.task_id.clone(),
-                        title: binding.title.clone(),
-                        checkout_root: binding.checkout_root.as_deref().map(str::to_string),
-                        reporting_token: binding.reporting_token.clone(),
-                    }),
-                    plan_root: None,
-                    plan_tasks: Vec::new(),
-                    plan_loaded: false,
-                });
+                ));
             }
         }
     }
-    let exact_pull_requests = if refresh_pull_requests {
+    identities
+}
+
+fn collect_exact_pull_request_probes(
+    state: &crate::AppState,
+    now: u64,
+    refresh_pull_requests: bool,
+) -> Vec<ExactPullRequestProbe> {
+    if refresh_pull_requests {
         let mut seen = std::collections::HashSet::new();
         let mut probes = state
             .work_ledger
-            .records()
-            .into_iter()
-            .filter_map(|record| record.pull_request)
+            .iter_records()
+            .filter_map(|record| record.pull_request.as_ref())
             .filter(|pr| seen.insert((pr.repository.clone(), pr.number)))
             .map(|pr| ExactPullRequestProbe {
-                repository: pr.repository,
+                repository: pr.repository.clone(),
                 number: pr.number,
                 result: Err("GitHub reconciliation has not run".to_string()),
             })
@@ -2379,27 +2569,19 @@ pub fn collect_probe(state: &crate::AppState) -> WorkProbe {
         probes
     } else {
         Vec::new()
-    };
-    WorkProbe {
-        panes,
-        exact_pull_requests,
     }
-}
-
-/// Stable pane identities currently represented by the session runtime,
-/// including headless and not-yet-materialized lazy restore panes. This is a
-/// model-only projection and performs no filesystem or GTK work.
-pub fn work_stream_runtime_identities(state: &crate::AppState) -> Vec<WorkIdentity> {
-    collect_probe(state)
-        .panes
-        .into_iter()
-        .map(|pane| pane.identity)
-        .collect()
 }
 
 pub fn work_stream_pane_metadata(
     state: &crate::AppState,
     records: &[WorkRecord],
+) -> HashMap<String, WorkStreamPaneMeta> {
+    work_stream_pane_metadata_from_records(state, records)
+}
+
+pub fn work_stream_pane_metadata_from_records<'a>(
+    state: &crate::AppState,
+    records: impl IntoIterator<Item = &'a WorkRecord>,
 ) -> HashMap<String, WorkStreamPaneMeta> {
     let mut metadata = HashMap::new();
     for (display_order, identity) in work_stream_runtime_identities(state)
@@ -2519,7 +2701,16 @@ pub fn task_truth_inputs(
     state: &crate::AppState,
     metadata: &HashMap<String, WorkStreamPaneMeta>,
 ) -> Vec<TaskTruthInput> {
-    let records = state.work_ledger.records();
+    task_truth_inputs_from_records(state, metadata, state.work_ledger.iter_records())
+}
+
+/// Reuse the caller's retained ledger view; storage remains a VecDeque.
+pub fn task_truth_inputs_from_records<'a>(
+    state: &crate::AppState,
+    metadata: &HashMap<String, WorkStreamPaneMeta>,
+    records: impl IntoIterator<Item = &'a WorkRecord>,
+) -> Vec<TaskTruthInput> {
+    let records = records.into_iter().collect::<Vec<_>>();
     let process_truth_fresh = crate::runtime_probe::runtime_process_truth_is_fresh(state);
     let mut origins = metadata.keys().cloned().collect::<Vec<_>>();
     origins.sort_by_key(|origin| {
@@ -2607,7 +2798,7 @@ pub fn task_truth_inputs(
                         current_identity
                             .and_then(|identity| work_identity_checkout_root(state, identity))
                     }),
-                latest_task_record,
+                latest_task_record.copied(),
                 &reconciliation,
             );
             if pull_request.as_ref().is_some_and(|pr| {
@@ -2730,8 +2921,14 @@ pub fn task_truth_for_record(
 pub(crate) fn latest_task_status_records(
     records: &[WorkRecord],
 ) -> HashMap<(String, String), &WorkRecord> {
+    latest_task_status_records_from_iter(records)
+}
+
+pub(crate) fn latest_task_status_records_from_iter<'a>(
+    records: impl IntoIterator<Item = &'a WorkRecord>,
+) -> HashMap<(String, String), &'a WorkRecord> {
     records
-        .iter()
+        .into_iter()
         .filter_map(|record| {
             record.task_status.as_ref()?;
             Some((
@@ -3003,22 +3200,27 @@ where
     }
 }
 
+pub(crate) fn exact_pull_request_command(repository: &str, number: u64) -> std::process::Command {
+    let mut command = crate::child_process::command("timeout");
+    command.args([
+        EXACT_PR_COMMAND_TIMEOUT,
+        "gh",
+        "pr",
+        "view",
+        &number.to_string(),
+        "--repo",
+        repository,
+        "--json",
+        "number,title,url,state,isDraft,reviewDecision,statusCheckRollup,headRefName,headRepositoryOwner,body",
+    ]);
+    command
+}
+
 fn fetch_exact_pull_request(
     repository: &str,
     number: u64,
 ) -> Result<crate::tracking::BranchPullRequestEntry, String> {
-    let output = std::process::Command::new("timeout")
-        .args([
-            EXACT_PR_COMMAND_TIMEOUT,
-            "gh",
-            "pr",
-            "view",
-            &number.to_string(),
-            "--repo",
-            repository,
-            "--json",
-            "number,title,url,state,isDraft,reviewDecision,statusCheckRollup,headRefName,headRepositoryOwner,body",
-        ])
+    let output = exact_pull_request_command(repository, number)
         .output()
         .map_err(|error| format!("GitHub refresh unavailable: {error}"))?;
     if !output.status.success() {
@@ -3539,10 +3741,10 @@ impl crate::AppState {
             }
         }
 
-        let mut by_root: HashMap<String, Vec<PaneProbe>> = HashMap::new();
+        let mut by_root: HashMap<String, Vec<&PaneProbe>> = HashMap::new();
         for pane in &panes {
             if let Some(root) = pane.plan_root.clone() {
-                by_root.entry(root).or_default().push(pane.clone());
+                by_root.entry(root).or_default().push(pane);
             }
         }
         for (root, mut panes) in by_root {
@@ -3562,11 +3764,12 @@ impl crate::AppState {
                             pane.identity.task_id.as_deref() == Some(task_id.as_str())
                                 && pane.binding_checkout_root.as_deref() == Some(root.as_str())
                         })
+                        .copied()
                         .collect()
                 } else {
                     // A checkout-level task creation is emitted once, associated
                     // with the deterministic first observing pane.
-                    panes.first().into_iter().collect()
+                    panes.first().copied().into_iter().collect()
                 };
                 for pane in targets {
                     let mut identity = pane.identity.clone();
@@ -4473,6 +4676,231 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_work_stream_projection_preserves_wrapped_deque_and_truth() {
+        let mut state = crate::AppState::new();
+        let mut records = VecDeque::with_capacity(4);
+        for seq in 1..=4 {
+            records.push_back(work_stream_record(seq, 1, WorkKind::AgentStateChanged));
+        }
+        records.pop_front();
+        records.push_back(work_stream_record(5, 2, WorkKind::AgentReportedBlocked));
+        assert!(
+            !records.as_slices().1.is_empty(),
+            "exercise wrapped storage"
+        );
+        state.work_ledger.records = records;
+        let owned = state.work_ledger.records();
+        assert_eq!(
+            state
+                .work_ledger
+                .iter_records()
+                .map(|r| r.seq)
+                .collect::<Vec<_>>(),
+            [2, 3, 4, 5]
+        );
+        for (borrowed, stored) in state
+            .work_ledger
+            .iter_records()
+            .zip(state.work_ledger.records.iter())
+        {
+            assert!(std::ptr::eq(borrowed, stored));
+        }
+        let metadata = work_stream_pane_metadata(&state, &owned);
+        assert_eq!(
+            metadata,
+            work_stream_pane_metadata_from_records(&state, state.work_ledger.iter_records())
+        );
+        assert_eq!(
+            project_task_truth_summary(&task_truth_inputs(&state, &metadata)),
+            project_task_truth_summary(&task_truth_inputs_from_records(&state, &metadata, &owned))
+        );
+        for filter in [
+            WorkStreamFilter::All,
+            WorkStreamFilter::History,
+            WorkStreamFilter::Attention,
+            WorkStreamFilter::Pane("pane-1".into()),
+        ] {
+            let mut old_palette = WorkStreamPalette::default();
+            let mut borrowed_palette = old_palette.clone();
+            assert_eq!(
+                project_work_stream(&owned, &mut old_palette, &filter, &metadata),
+                project_work_stream_from_records(
+                    state.work_ledger.iter_records(),
+                    &mut borrowed_palette,
+                    &filter,
+                    &metadata
+                )
+            );
+            assert_eq!(old_palette, borrowed_palette);
+        }
+    }
+
+    #[test]
+    fn work_stream_current_identities_match_probe_fields_and_rebinding() {
+        let mut state = crate::AppState::new();
+        let workspace = state.active_workspace;
+        let (tab_id, pane_id) = crate::seed_headless_terminal_tab(
+            &mut state,
+            workspace,
+            "identity fields",
+            crate::HeadlessPaneSeed::default(),
+        )
+        .unwrap();
+        state
+            .headless_pane_mut(tab_id, pane_id)
+            .unwrap()
+            .current_task = Some(crate::task_binding::PaneTaskBinding {
+            task_id: "TASK-A".into(),
+            title: "Task A".into(),
+            checkout_root: Some("/repo".into()),
+            reporting_token: "ctx-11111111111111111111111111111111".into(),
+        });
+        let identities = work_stream_runtime_identities(&state);
+        let probe = collect_probe(&state);
+        assert_eq!(
+            identities,
+            probe
+                .panes
+                .iter()
+                .map(|pane| pane.identity.clone())
+                .collect::<Vec<_>>()
+        );
+        let identity = identities
+            .iter()
+            .find(|identity| identity.tab_id == tab_id && identity.pane_id == pane_id)
+            .unwrap();
+        assert_eq!(identity.task_id.as_deref(), Some("TASK-A"));
+        assert_eq!(identity.task_title.as_deref(), Some("Task A"));
+        assert_eq!(identity.tab_name, "identity fields");
+        assert_eq!(identity.workspace_id, workspace);
+        state
+            .headless_pane_mut(tab_id, pane_id)
+            .unwrap()
+            .current_task
+            .as_mut()
+            .unwrap()
+            .task_id = "TASK-B".into();
+        assert_eq!(
+            work_stream_runtime_identities(&state)[0].task_id.as_deref(),
+            Some("TASK-B")
+        );
+        assert!(!pane_probe_is_current(&state, &probe.panes[0]));
+    }
+
+    #[test]
+    fn work_stream_inflight_probe_uses_current_new_and_removed_origins() {
+        let mut state = crate::AppState::new();
+        let workspace = state.active_workspace;
+        let (old_tab, _) = crate::seed_headless_terminal_tab(
+            &mut state,
+            workspace,
+            "old",
+            crate::HeadlessPaneSeed::default(),
+        )
+        .unwrap();
+        let stale = collect_probe(&state);
+        let (new_tab, _) = crate::seed_headless_terminal_tab(
+            &mut state,
+            workspace,
+            "new",
+            crate::HeadlessPaneSeed::default(),
+        )
+        .unwrap();
+        let current = collect_probe(&state);
+        let append = |state: &mut crate::AppState, identity: WorkIdentity, name: &str| {
+            let mut record = draft(name, name);
+            record.identity = identity;
+            state.work_ledger.append(record).unwrap()
+        };
+        let old_record = append(&mut state, stale.panes[0].identity.clone(), "old work");
+        let new_record = append(
+            &mut state,
+            current
+                .panes
+                .iter()
+                .find(|pane| pane.identity.tab_id == new_tab)
+                .unwrap()
+                .identity
+                .clone(),
+            "new work",
+        );
+        for workspace in &mut state.workspaces {
+            workspace.tabs.retain(|tab| tab.id != old_tab);
+        }
+        state.observe_work_probe(stale);
+        assert_eq!(
+            state
+                .work_ledger
+                .reconciliation_for(old_record.seq)
+                .origin_status,
+            "historical"
+        );
+        assert_eq!(
+            state
+                .work_ledger
+                .reconciliation_for(new_record.seq)
+                .origin_status,
+            "live"
+        );
+        assert!(work_stream_runtime_identities(&state)
+            .iter()
+            .all(|identity| identity.tab_id != old_tab));
+    }
+
+    #[test]
+    fn work_stream_current_identity_traversal_includes_pending_split_panes() {
+        let mut state = crate::AppState::new();
+        let workspace = state.active_workspace;
+        let leaf = || crate::session::SavedPaneNode::Leaf {
+            work_origin: None,
+            cwd: Some("/repo".into()),
+            ssh_command: None,
+            tmux_session: None,
+            tmux_host: None,
+            tmux_identity: None,
+            current_task: None,
+            agent_session: None,
+        };
+        let saved = crate::session::SavedPaneNode::Split {
+            direction: "vertical".into(),
+            ratio: 0.5,
+            first: Box::new(leaf()),
+            second: Box::new(leaf()),
+        };
+        let tab_id = crate::seed_pending_restore_tab(
+            &mut state,
+            workspace,
+            "lazy split",
+            saved,
+            Some("/repo".into()),
+        )
+        .unwrap();
+        let identities = work_stream_runtime_identities(&state);
+        assert_eq!(
+            identities
+                .iter()
+                .map(|identity| identity.pane_id)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert!(identities.iter().all(|identity| identity.tab_id == tab_id));
+        assert_ne!(identities[0].pane_origin, identities[1].pane_origin);
+        assert_eq!(
+            identities,
+            collect_probe(&state)
+                .panes
+                .into_iter()
+                .map(|pane| pane.identity)
+                .collect::<Vec<_>>()
+        );
+        let metadata =
+            work_stream_pane_metadata_from_records(&state, state.work_ledger.iter_records());
+        assert!(metadata
+            .values()
+            .all(|meta| meta.origin_state == WorkStreamOriginState::Lazy));
+    }
+
+    #[test]
     fn large_origin_flip_emits_summary_plus_bounded_per_entity_transitions() {
         let mut state = crate::AppState::new();
         for index in 0..=RECONCILIATION_EVENT_BURST_LIMIT {
@@ -4854,6 +5282,75 @@ mod tests {
     }
 
     #[test]
+    fn competing_ledger_writers_use_distinct_private_temporaries() {
+        let root = temp_path("competing-writers").with_extension("dir");
+        let path = root.join("ledger.json");
+        write_atomically(&path, r#"{"writer":0}"#).unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let mut writers = Vec::new();
+        for writer in 1..=2 {
+            let path = path.clone();
+            let ready = ready_tx.clone();
+            let (release_tx, release_rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                write_atomically_with(&path, |file| {
+                    file.write_all(format!(r#"{{"writer":{writer},"payload":""#).as_bytes())?;
+                    ready.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    file.write_all(b"complete\"}")
+                })
+            });
+            writers.push((release_tx, handle));
+        }
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        // Both writers have incomplete content open simultaneously. Neither
+        // may alter the visible destination or share the other's temporary.
+        let before = fs::read_to_string(&path).unwrap();
+        let temporaries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| entry != &path)
+            .collect();
+        let modes: Vec<_> = temporaries
+            .iter()
+            .map(|entry| fs::metadata(entry).unwrap().permissions().mode() & 0o777)
+            .collect();
+        let partials: Vec<_> = temporaries
+            .iter()
+            .map(|entry| fs::read_to_string(entry).unwrap())
+            .collect();
+        let mut published = Vec::new();
+        for (release, handle) in writers {
+            release.send(()).unwrap();
+            handle.join().unwrap().unwrap();
+            published.push(fs::read_to_string(&path).unwrap());
+        }
+        assert_eq!(before, r#"{"writer":0}"#);
+        assert_eq!(temporaries.len(), 2);
+        assert_ne!(temporaries[0], temporaries[1]);
+        assert_eq!(modes, vec![0o600, 0o600]);
+        for writer in 1..=2 {
+            assert!(partials.contains(&format!(r#"{{"writer":{writer},"payload":""#)));
+            let value: serde_json::Value = serde_json::from_str(&published[writer - 1]).unwrap();
+            assert_eq!(value["writer"], writer);
+            assert_eq!(value["payload"], "complete");
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn writer_preserves_fifo_order_and_private_permissions_even_with_stale_temp() {
         let root = temp_path("permissions-root").with_extension("dir");
         let path = root.join("ledger.json");
@@ -4871,6 +5368,8 @@ mod tests {
         }
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "stale");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         let saved: PersistedLedger =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
@@ -7260,6 +7759,204 @@ mod tests {
             .observe_pull_request("pane:owner/repo:7:TASK", &pr)
             .is_empty());
         let _ = fs::remove_file(path);
+    }
+
+    /// A writer that parks each write until the test opens the gate, and
+    /// reports every entry so the test knows the writer thread is held.
+    fn latched_writer(
+        entered: mpsc::Sender<()>,
+        gate: mpsc::Receiver<()>,
+    ) -> impl Fn(&Path, &str) -> io::Result<()> + Send + 'static {
+        let gate = Mutex::new(gate);
+        move |path, json| {
+            let _ = entered.send(());
+            // A dropped gate releases the writer so abandoned threads finish.
+            let _ = gate.lock().unwrap().recv();
+            write_atomically(path, json)
+        }
+    }
+
+    #[test]
+    fn shutdown_barrier_waits_for_latched_final_snapshot() {
+        let path = temp_path("shutdown-latched");
+        let (entered_tx, entered) = mpsc::channel();
+        let (gate, gate_rx) = mpsc::channel();
+        let completed = Arc::new(AtomicUsize::new(0));
+        let latched = latched_writer(entered_tx, gate_rx);
+        let finished = Arc::clone(&completed);
+        let mut ledger = WorkLedger::with_test_writer("test", path.clone(), move |path, json| {
+            latched(path, json)?;
+            finished.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        ledger.append_at(10, draft("one", "first"));
+        entered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("writer should be held at the latch");
+        // Final changes are queued while the first write is still latched.
+        ledger.append_at(11, draft("two", "final"));
+        let view = WorkStreamPreferences {
+            filter: WorkStreamFilter::Attention,
+            ..ledger.view_preferences()
+        };
+        ledger.set_view_preferences(view.clone());
+
+        // Run the barrier on its own thread so this thread can drive the
+        // writer, recording how many writes had finished when it returned.
+        let (barrier_entered_tx, barrier_entered) = mpsc::channel();
+        let returned = Arc::new(AtomicBool::new(false));
+        let barrier = {
+            let completed = Arc::clone(&completed);
+            let returned = Arc::clone(&returned);
+            std::thread::spawn(move || {
+                barrier_entered_tx.send(()).unwrap();
+                let outcome = ledger.shutdown_persistence(std::time::Duration::from_secs(10));
+                let completed_at_return = completed.load(Ordering::SeqCst);
+                returned.store(true, Ordering::SeqCst);
+                (outcome, completed_at_return)
+            })
+        };
+        barrier_entered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("barrier should start");
+
+        // Release the first write, hold the final snapshot's write, and check
+        // the barrier has not returned before letting that write finish.
+        gate.send(()).unwrap();
+        entered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("final snapshot write should start");
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+        assert!(
+            !returned.load(Ordering::SeqCst),
+            "shutdown returned while the final snapshot write was held"
+        );
+        gate.send(()).unwrap();
+        let (outcome, completed_at_return) = barrier.join().unwrap();
+        assert_eq!(outcome, LedgerShutdown::Durable);
+        assert_eq!(
+            completed_at_return, 2,
+            "shutdown must wait for the writer acknowledgement"
+        );
+
+        let restored = WorkLedger::with_storage("test", path.clone(), 10, u64::MAX);
+        let summaries = restored
+            .records()
+            .into_iter()
+            .map(|record| record.summary)
+            .collect::<Vec<_>>();
+        assert_eq!(summaries, ["first", "final"]);
+        assert_eq!(restored.view_preferences().filter, view.filter);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn shutdown_barrier_stops_accepting_mutations_and_runs_once() {
+        let path = temp_path("shutdown-once");
+        let writes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&writes);
+        let mut ledger = WorkLedger::with_test_writer("test", path.clone(), move |path, json| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            write_atomically(path, json)
+        });
+        ledger.append_at(10, draft("one", "kept"));
+        assert_eq!(
+            ledger.shutdown_persistence(std::time::Duration::from_secs(5)),
+            LedgerShutdown::Durable
+        );
+        let writes_at_barrier = writes.load(Ordering::SeqCst);
+
+        assert!(ledger.append_at(11, draft("two", "late")).is_none());
+        ledger.set_view_preferences(WorkStreamPreferences {
+            filter: WorkStreamFilter::History,
+            ..ledger.view_preferences()
+        });
+        assert_eq!(ledger.clear_all(), 0);
+        assert_eq!(ledger.clear_pane("pane-test"), 0);
+        // Retention, PR observation, and replay watermarks are frozen too.
+        ledger.max_age_ms = 1;
+        assert!(!ledger.prune_at(1_000));
+        assert_eq!(ledger.records().len(), 1);
+        let pr = crate::tracking::BranchPullRequestEntry {
+            number: 7,
+            title: "Work".into(),
+            state: "open".into(),
+            is_draft: false,
+            review_decision: None,
+            url: Some("https://github.com/owner/repo/pull/7".into()),
+            head_ref_name: "agent/work".into(),
+            head_ref_oid: None,
+            head_repository_owner: "owner".into(),
+            base_ref_name: "main".into(),
+            updated_at: None,
+            checks: crate::tracking::PullRequestChecks::Pending,
+            correlation: None,
+            correlation_marker_present: false,
+        };
+        assert!(ledger
+            .observe_pull_request("pane:owner/repo:7:TASK", &pr)
+            .is_empty());
+        assert!(ledger.pull_request_snapshots.is_empty());
+        assert!(!ledger.note_message_ordinal("pane:session", 7));
+        assert!(!ledger.note_file_ordinal("file:pane:session", 9));
+        assert!(ledger.last_message_ordinals.is_empty());
+        assert!(ledger.last_file_ordinals.is_empty());
+        assert_eq!(
+            ledger.shutdown_persistence(std::time::Duration::from_secs(5)),
+            LedgerShutdown::AlreadyShutDown
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), writes_at_barrier);
+
+        let restored = WorkLedger::with_storage("test", path.clone(), 10, u64::MAX);
+        assert_eq!(restored.records().len(), 1);
+        assert_eq!(restored.view_preferences().filter, WorkStreamFilter::All);
+        assert!(restored.pull_request_snapshots.is_empty());
+        assert!(restored.last_message_ordinals.is_empty());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn shutdown_barrier_times_out_on_blocked_writer() {
+        let path = temp_path("shutdown-blocked");
+        let (entered_tx, entered) = mpsc::channel();
+        let (gate, gate_rx) = mpsc::channel::<()>();
+        let mut ledger =
+            WorkLedger::with_test_writer("test", path.clone(), latched_writer(entered_tx, gate_rx));
+        ledger.append_at(10, draft("one", "stuck"));
+        entered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("writer should be held at the latch");
+
+        let budget = std::time::Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let outcome = ledger.shutdown_persistence(budget);
+        let elapsed = started.elapsed();
+        assert_eq!(outcome, LedgerShutdown::TimedOut);
+        assert!(outcome.is_incomplete());
+        assert!(elapsed >= budget);
+        assert!(
+            elapsed < budget + std::time::Duration::from_secs(2),
+            "shutdown must not join a blocked writer: {elapsed:?}"
+        );
+        drop(ledger);
+        drop(gate);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn shutdown_barrier_reports_write_error_as_incomplete() {
+        let path = temp_path("shutdown-error");
+        let mut ledger = WorkLedger::with_test_writer("test", path.clone(), |_, _| {
+            Err(io::Error::other("injected write failure"))
+        });
+        ledger.append_at(10, draft("one", "lost"));
+        let outcome = ledger.shutdown_persistence(std::time::Duration::from_secs(5));
+        assert!(
+            matches!(&outcome, LedgerShutdown::Failed(error) if error.contains("injected write failure")),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert!(outcome.is_incomplete());
+        assert!(!path.exists());
     }
 
     #[test]

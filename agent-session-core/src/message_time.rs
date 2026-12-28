@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const TAIL_BYTES: u64 = 1024 * 1024;
 
@@ -33,19 +34,19 @@ pub(crate) fn last_user_message(path: &Path, provider: &str) -> Option<u64> {
 }
 
 fn timestamp(value: &Value) -> Option<u64> {
-    let millis = if let Some(text) = value.as_str() {
-        u64::try_from(
-            chrono::DateTime::parse_from_rfc3339(text)
-                .ok()?
-                .timestamp_millis(),
-        )
-        .ok()?
-    } else {
-        value.as_u64()?
-    };
-    // Reject values outside the representable range rather than sorting nonsense first.
-    chrono::DateTime::from_timestamp_millis(i64::try_from(millis).ok()?)?;
-    Some(millis)
+    if let Some(millis) = value.as_u64() {
+        // Keep the launcher's display range through 262142-12-31 23:59:59.999 UTC.
+        const MAX_MILLIS: u64 = 8_210_266_876_799_999;
+        return (millis <= MAX_MILLIS).then_some(millis);
+    }
+
+    let text = value.as_str()?;
+    // The time crate accepts any one-byte separator. Keep the provider formats.
+    if !matches!(text.as_bytes().get(10)?, b'T' | b't' | b' ') {
+        return None;
+    }
+    let parsed = OffsetDateTime::parse(text, &Rfc3339).ok()?;
+    u64::try_from(parsed.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
 }
 
 fn is_user_message(value: &Value, provider: &str) -> bool {
@@ -119,10 +120,24 @@ mod tests {
             &json!({"type":"message","message":{"role":"assistant","content":"reply"}}),
             "pi"
         ));
-        assert_eq!(
-            timestamp(&json!("2026-09-06T10:00:00-05:00")),
-            timestamp(&json!("2026-09-06T15:00:00Z"))
-        );
+    }
+
+    #[test]
+    fn timestamps_preserve_milliseconds_and_reject_invalid_records() {
+        for text in [
+            "1970-01-01T01:00:00.123999+01:00",
+            "1970-01-01t00:00:00.123z",
+            "1970-01-01 00:00:00.123Z",
+        ] {
+            assert_eq!(timestamp(&json!(text)), Some(123));
+        }
+        for millis in [0, 123, 8_210_266_876_799_999_u64] {
+            assert_eq!(timestamp(&json!(millis)), Some(millis));
+        }
+        assert_eq!(timestamp(&json!("1969-12-31T23:59:59.999999Z")), None);
+        assert_eq!(timestamp(&json!("1970-01-01X00:00:00Z")), None);
+        assert_eq!(timestamp(&json!("1970-01-01T00:00:00")), None);
+        assert_eq!(timestamp(&json!(8_210_266_876_800_000_u64)), None);
         assert_eq!(timestamp(&json!(u64::MAX)), None);
     }
 

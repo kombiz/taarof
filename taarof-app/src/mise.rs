@@ -1,10 +1,11 @@
 /// Discover mise tasks by shelling out to `mise tasks ls --json`.
 /// Returns an empty vec if mise is not installed or no tasks are found.
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod bounded_tests;
 mod cache;
 mod chip;
 mod local;
@@ -13,6 +14,7 @@ mod remote;
 pub use self::remote::shell_quote;
 
 pub(crate) use self::cache::{cached_task_discovery, spawn_task_discovery};
+pub(crate) use self::cache::{subscribe_task_discovery, TaskDiscoverySubscription};
 pub(crate) use self::chip::tool_version_chip_text_for_target;
 #[cfg(test)]
 pub(crate) use self::local::local_discovery_target;
@@ -37,8 +39,9 @@ use self::local::{classify_task_scope, find_mise, normalize_mise_binary_path};
 use self::cache::spawn_task_discovery_for_test;
 #[cfg(test)]
 pub(crate) use self::cache::{
-    clear_task_discovery_cache_for_test, set_pending_task_discovery_for_test,
-    set_ready_task_discovery_for_test, task_discovery_test_guard,
+    clear_task_discovery_cache_for_test, complete_current_task_discovery_for_test,
+    set_pending_task_discovery_for_test, set_ready_task_discovery_for_test,
+    task_discovery_test_guard, task_subscriber_count_for_test,
 };
 #[cfg(test)]
 pub(crate) use self::chip::{
@@ -259,7 +262,14 @@ enum DiscoveryCacheLocation {
 
 #[derive(Debug, Clone)]
 enum TaskDiscoveryCacheEntry {
-    Pending,
+    Pending {
+        generation: u64,
+        started_at: Instant,
+    },
+    Failed {
+        reason: DiscoveryFailure,
+        completed_at: Instant,
+    },
     Ready {
         tasks: Vec<MiseTask>,
         completed_at: Instant,
@@ -268,7 +278,14 @@ enum TaskDiscoveryCacheEntry {
 
 #[derive(Debug, Clone)]
 enum ToolVersionCacheEntry {
-    Pending,
+    Pending {
+        generation: u64,
+        started_at: Instant,
+    },
+    Failed {
+        reason: DiscoveryFailure,
+        completed_at: Instant,
+    },
     Ready {
         chip: Option<String>,
         completed_at: Instant,
@@ -285,6 +302,7 @@ enum ToolVersionDiscoveryRequest {
 #[derive(Debug, Default)]
 struct TaskDiscoveryCache {
     entries: std::collections::HashMap<DiscoveryCacheKey, TaskDiscoveryCacheEntry>,
+    subscribers: std::collections::HashMap<u64, cache::Subscriber>,
 }
 
 #[derive(Debug, Default)]
@@ -296,7 +314,88 @@ struct ToolVersionCache {
 pub(crate) enum CachedTaskDiscovery {
     Missing,
     Pending,
+    Failed(DiscoveryFailure),
     Ready(Vec<MiseTask>),
+}
+
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCOVERY_LEASE: Duration = Duration::from_secs(6);
+const DISCOVERY_RETRY: Duration = Duration::from_secs(2);
+const DISCOVERY_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiscoveryFailure {
+    Timeout,
+    OutputLimit,
+    Process,
+    Exit,
+    InvalidJson,
+    Unavailable,
+}
+
+impl DiscoveryFailure {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "discovery timed out",
+            Self::OutputLimit => "discovery output exceeded limit",
+            Self::Process => "discovery process failed",
+            Self::Exit => "discovery command failed",
+            Self::InvalidJson => "discovery returned invalid JSON",
+            Self::Unavailable => "discovery unavailable",
+        }
+    }
+}
+
+fn next_discovery_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    // Retain the validated Rust 1.98 API despite its Rust 1.99 deprecation.
+    #[allow(deprecated)]
+    let generation = NEXT
+        .fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |generation| generation.checked_add(1),
+        )
+        .expect("discovery generation exhausted");
+    generation
+}
+
+fn run_discovery_command(
+    command: std::process::Command,
+    timeout: Duration,
+) -> Result<String, DiscoveryFailure> {
+    discovery_output(crate::tmux_process::run_command(
+        command,
+        timeout,
+        DISCOVERY_OUTPUT_LIMIT,
+    ))
+}
+
+fn discovery_output(outcome: crate::tmux_process::Outcome) -> Result<String, DiscoveryFailure> {
+    // Only runner-owned classifications are inspected; captured child output
+    // and spawn error values never enter viewer text or failure diagnostics.
+    if outcome.spawn_error.is_some() {
+        return Err(DiscoveryFailure::Process);
+    }
+    if let Some(error) = outcome.error {
+        return Err(if error.starts_with("command timed out") {
+            DiscoveryFailure::Timeout
+        } else if error.starts_with("command output exceeded") {
+            DiscoveryFailure::OutputLimit
+        } else {
+            DiscoveryFailure::Process
+        });
+    }
+    if !outcome.status.is_some_and(|status| status.success()) {
+        return Err(DiscoveryFailure::Exit);
+    }
+    Ok(outcome.stdout)
+}
+
+fn parse_tasks_json(output: &str) -> Result<Vec<MiseTask>, DiscoveryFailure> {
+    let tasks: Vec<MiseTask> =
+        serde_json::from_str(output).map_err(|_| DiscoveryFailure::InvalidJson)?;
+    Ok(tasks.into_iter().filter(|task| !task.hide).collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -702,6 +801,68 @@ pub(crate) fn task_target_for_tab(state: &crate::AppState, tab_id: u32) -> Optio
     }
 }
 
+/// Immutable GTK-local viewer identity, independent of the cache generation.
+/// Sidebar rows bind to their own tab; the palette additionally binds to the
+/// active selection. Both reject target-equal focus/location round trips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskViewerIdentity {
+    tab_id: u32,
+    pane_id: u32,
+    tab_epoch: u64,
+    location: Option<(String, u64)>,
+    selection_epoch: Option<u64>,
+}
+
+impl TaskViewerIdentity {
+    pub(crate) fn for_tab(state: &crate::AppState, tab_id: u32) -> Option<Self> {
+        let (_, tab) = state.find_tab(tab_id)?;
+        Some(Self {
+            tab_id,
+            pane_id: tab.focused_pane_id,
+            tab_epoch: state.task_pane_epoch(tab_id),
+            location: tab
+                .panes
+                .leaf(tab.focused_pane_id)
+                .or_else(|| tab.panes.first_leaf())
+                .map(|leaf| (leaf.work_origin.clone(), leaf.location_generation)),
+            selection_epoch: None,
+        })
+    }
+
+    pub(crate) fn for_active(state: &crate::AppState) -> Option<Self> {
+        let mut identity = Self::for_tab(state, state.active_tab()?.id)?;
+        identity.selection_epoch = Some(state.task_viewer_epoch());
+        Some(identity)
+    }
+
+    pub(crate) fn is_current(&self, state: &crate::AppState) -> bool {
+        let current = if self.selection_epoch.is_some() {
+            Self::for_active(state)
+        } else {
+            Self::for_tab(state, self.tab_id)
+        };
+        current.as_ref() == Some(self)
+    }
+}
+
+pub(crate) fn subscribe_task_discovery_for_viewer(
+    state: &std::rc::Rc<std::cell::RefCell<crate::AppState>>,
+    identity: TaskViewerIdentity,
+    target: &DiscoveryTarget,
+    callback: impl FnOnce(CachedTaskDiscovery) + 'static,
+) -> TaskDiscoverySubscription {
+    let state = std::rc::Rc::downgrade(state);
+    subscribe_task_discovery(target, move |result| {
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let current = identity.is_current(&state.borrow());
+        if current {
+            callback(result);
+        }
+    })
+}
+
 fn focused_target(state: &crate::AppState) -> Option<DiscoveryTarget> {
     let tab_id = state.active_tab()?.id;
     discovery_target_for_tab(state, tab_id)
@@ -745,61 +906,18 @@ fn local_discovery_dir(state: &crate::AppState, initial: Option<&str>) -> String
         .unwrap_or_else(|| ".".into())
 }
 
-fn discover_remote_tasks(host: &str, cwd: &str, ssh_argv: &[String]) -> Vec<MiseTask> {
+fn discover_remote_tasks(
+    _host: &str,
+    cwd: &str,
+    ssh_argv: &[String],
+) -> Result<Vec<MiseTask>, DiscoveryFailure> {
     let remote_command = remote_mise_shell_command(cwd, &["tasks", "ls", "--json"]);
-    let Some(argv) =
+    let argv =
         ssh_command_with_remote_exec(ssh_argv, remote_command, false, &["-o", "BatchMode=yes"])
-    else {
-        crate::diagnostics::record_command_failure(
-            "mise",
-            "remote-discover",
-            format!("remote mise unsupported for {host}:{cwd}"),
-            Some(serde_json::json!({
-                "host": host,
-                "cwd": cwd,
-            })),
-        );
-        return Vec::new();
-    };
-
-    let output = Command::new(&argv[0]).args(&argv[1..]).output();
-    match output {
-        Ok(out) => {
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                crate::diagnostics::record_command_failure(
-                    "mise",
-                    "remote-discover",
-                    format!("remote mise failed in {host}:{cwd}"),
-                    Some(serde_json::json!({
-                        "host": host,
-                        "cwd": cwd,
-                        "status": out.status.to_string(),
-                        "stderr": stderr.trim(),
-                        "argv": argv,
-                    })),
-                );
-                return Vec::new();
-            }
-            let tasks: Vec<MiseTask> = serde_json::from_slice(&out.stdout).unwrap_or_default();
-            eprintln!("taarof: mise found {} tasks in {host}:{cwd}", tasks.len());
-            tasks.into_iter().filter(|t| !t.hide).collect()
-        }
-        Err(e) => {
-            crate::diagnostics::record_command_failure(
-                "mise",
-                "remote-discover",
-                format!("remote mise failed to run for {host}:{cwd}"),
-                Some(serde_json::json!({
-                    "host": host,
-                    "cwd": cwd,
-                    "argv": argv,
-                    "error": e.to_string(),
-                })),
-            );
-            Vec::new()
-        }
-    }
+            .ok_or(DiscoveryFailure::Unavailable)?;
+    let mut command = crate::child_process::command(&argv[0]);
+    command.args(&argv[1..]);
+    parse_tasks_json(&run_discovery_command(command, DISCOVERY_TIMEOUT)?)
 }
 
 /// Discover mise tasks for a given directory.
@@ -821,10 +939,17 @@ pub fn discover_tasks(cwd: &str) -> Vec<MiseTask> {
     discover_tasks_for_target(&local_discovery_target(cwd))
 }
 
+#[cfg(test)]
 pub fn discover_tasks_for_target(target: &DiscoveryTarget) -> Vec<MiseTask> {
+    try_discover_tasks_for_target(target).unwrap_or_default()
+}
+
+fn try_discover_tasks_for_target(
+    target: &DiscoveryTarget,
+) -> Result<Vec<MiseTask>, DiscoveryFailure> {
     #[cfg(test)]
     if let Some(tasks) = run_discover_tasks_test_probe(target) {
-        return tasks;
+        return Ok(tasks);
     }
 
     let tasks = match target {
@@ -836,7 +961,7 @@ pub fn discover_tasks_for_target(target: &DiscoveryTarget) -> Vec<MiseTask> {
                     "cwd": cwd,
                 }),
             ) else {
-                return Vec::new();
+                return Err(DiscoveryFailure::Unavailable);
             };
 
             discover_tasks_with_binary(cwd, &binary_path)
@@ -848,7 +973,7 @@ pub fn discover_tasks_for_target(target: &DiscoveryTarget) -> Vec<MiseTask> {
         } => discover_remote_tasks(host, cwd, ssh_argv),
     };
 
-    filter_tasks_for_target(tasks, target)
+    Ok(filter_tasks_for_target(tasks?, target))
 }
 
 pub(crate) fn standard_actions_from_tasks(

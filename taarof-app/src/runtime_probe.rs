@@ -242,6 +242,16 @@ pub(crate) trait RuntimeProbeSource {
     fn verified_executable_name(&self, _pid: i32) -> Option<String> {
         None
     }
+    fn verified_executable_with_cmdline(
+        &self,
+        pid: i32,
+        _argv: Option<&[String]>,
+    ) -> Option<String> {
+        self.verified_executable_name(pid)
+    }
+    fn process_start_unix_ms(&self, _pid: i32) -> Option<u64> {
+        None
+    }
     fn child_pids(&self, pid: i32) -> Vec<i32>;
     fn process_comm(&self, pid: i32) -> Option<String>;
     fn process_cmdline(&self, pid: i32) -> Option<Vec<String>>;
@@ -255,10 +265,18 @@ pub(crate) struct ProcProbeSource;
 
 impl RuntimeProbeSource for ProcProbeSource {
     fn verified_executable_name(&self, pid: i32) -> Option<String> {
+        self.verified_executable_with_cmdline(pid, agents::get_process_cmdline(pid).as_deref())
+    }
+
+    fn verified_executable_with_cmdline(
+        &self,
+        pid: i32,
+        argv: Option<&[String]>,
+    ) -> Option<String> {
         let executable = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
         // Native launchers can resolve to versioned filenames. A named argv[0]
         // is usable only when its actual file resolves to this process's exe.
-        let argv = agents::get_process_cmdline(pid)?;
+        let argv = argv?;
         if let Some(invocation) = argv.first() {
             let candidates: Vec<_> = if invocation.starts_with('/') {
                 vec![std::path::PathBuf::from(invocation)]
@@ -281,6 +299,10 @@ impl RuntimeProbeSource for ProcProbeSource {
 
     fn probe_process_root(&self, pid: i32) -> Result<(Vec<i32>, Option<String>), String> {
         agents::try_get_root_process_facts(pid)
+    }
+
+    fn process_start_unix_ms(&self, pid: i32) -> Option<u64> {
+        agents::process_start_unix_ms(pid)
     }
 
     fn child_pids(&self, pid: i32) -> Vec<i32> {
@@ -317,6 +339,8 @@ pub(crate) struct RuntimeProbeSnapshot {
     pub pane_pids: BTreeMap<PaneKey, i32>,
     pub pane_process_states: HashMap<PaneKey, PaneProcessState>,
     pub pane_agents: HashMap<PaneKey, AgentStatus>,
+    /// Current provider process identity for display-only completion payloads.
+    pub pane_agent_generations: HashMap<PaneKey, (i32, u64)>,
     /// Strict executable + explicit session identity; advisory matches never enter.
     pub pane_exact_agents: HashMap<PaneKey, AgentStatus>,
     pub tab_agents: HashMap<u32, AgentStatus>,
@@ -334,6 +358,8 @@ impl RuntimeProbeSnapshot {
         self.pane_process_states
             .retain(|(tab, _), _| live.contains(tab));
         self.pane_agents.retain(|(tab, _), _| live.contains(tab));
+        self.pane_agent_generations
+            .retain(|(tab, _), _| live.contains(tab));
         self.pane_exact_agents
             .retain(|(tab, _), _| live.contains(tab));
         self.tab_agents.retain(|tab, _| live.contains(tab));
@@ -357,6 +383,7 @@ impl RuntimeProbeSnapshot {
         }
         let mut pane_process_states = HashMap::new();
         let mut pane_agents = HashMap::new();
+        let mut pane_agent_generations = HashMap::new();
         let mut pane_exact_agents = HashMap::new();
 
         for (tab_id, pane_id, pid) in pane_pids {
@@ -368,6 +395,14 @@ impl RuntimeProbeSnapshot {
                 (*tab_id, *pane_id),
                 cache.agent_status_for_root(source, *pid),
             );
+            if let Some(agent) = pane_agents
+                .get(&(*tab_id, *pane_id))
+                .and_then(|status| status.agent_name.as_deref())
+            {
+                if let Some(generation) = cache.agent_generation_for_root(source, *pid, agent) {
+                    pane_agent_generations.insert((*tab_id, *pane_id), generation);
+                }
+            }
             if let Some(status) = cache.exact_agent_status_for_root(source, *pid) {
                 pane_exact_agents.insert((*tab_id, *pane_id), status);
             }
@@ -422,6 +457,7 @@ impl RuntimeProbeSnapshot {
             pane_pids: pane_pid_key(pane_pids),
             pane_process_states,
             pane_agents,
+            pane_agent_generations,
             pane_exact_agents,
             tab_agents,
             tab_ports,
@@ -447,6 +483,7 @@ impl RuntimeProbeSnapshot {
             pane_pids: pane_pid_key(pane_pids),
             pane_process_states: HashMap::new(),
             pane_agents: HashMap::new(),
+            pane_agent_generations: HashMap::new(),
             pane_exact_agents: HashMap::new(),
             tab_agents: HashMap::new(),
             tab_ports: HashMap::new(),
@@ -460,6 +497,7 @@ impl RuntimeProbeSnapshot {
     pub(crate) fn reconcile(mut self, previous: Option<&Self>) -> Self {
         if !matches!(self.process_probe, ProbeState::Ok) {
             self.pane_exact_agents.clear();
+            self.pane_agent_generations.clear();
             if let Some(previous) = previous.filter(|previous| {
                 previous.process_observed_at_unix_ms.is_some()
                     && (self
@@ -870,6 +908,7 @@ struct ProcessFacts {
     children: OnceCell<Vec<i32>>,
     comm: OnceCell<Option<String>>,
     cmdline: OnceCell<Option<Vec<String>>>,
+    executable: OnceCell<Option<String>>,
     cwd: OnceCell<Option<String>>,
     socket_inodes: OnceCell<Vec<u64>>,
 }
@@ -936,6 +975,18 @@ impl ProcessTreeCache {
         self.facts(pid)
             .cwd
             .get_or_init(|| source.process_cwd(pid))
+            .clone()
+    }
+
+    fn executable<S: RuntimeProbeSource + ?Sized>(
+        &mut self,
+        source: &S,
+        pid: i32,
+    ) -> Option<String> {
+        let argv = self.cmdline(source, pid);
+        self.facts(pid)
+            .executable
+            .get_or_init(|| source.verified_executable_with_cmdline(pid, argv.as_deref()))
             .clone()
     }
 
@@ -1051,19 +1102,32 @@ impl ProcessTreeCache {
         let cwd = self.cwd(source, root);
         let facts = tree
             .into_iter()
-            .map(|pid| {
-                (
-                    pid,
-                    source.verified_executable_name(pid),
-                    self.cmdline(source, pid),
-                )
-            })
+            .map(|pid| (pid, self.executable(source, pid), self.cmdline(source, pid)))
             .collect::<Vec<_>>();
         let exact = agents::detect_exact_agent_in_process_facts(cwd.as_deref(), &facts)?;
         // A native tool nested under an interpreted agent is not the pane
         // owner. Advisory evidence may veto a conflicting owner; it can never
         // supply the executable/session proof required above.
         (self.agent_status_for_root(source, root) == exact).then_some(exact)
+    }
+
+    fn agent_generation_for_root<S: RuntimeProbeSource + ?Sized>(
+        &mut self,
+        source: &S,
+        root: i32,
+        expected_agent: &str,
+    ) -> Option<(i32, u64)> {
+        for pid in self.collect_agent_tree(source, root) {
+            let (_, comm, argv) = self.process_tuple(source, pid);
+            if agents::native_process_matches_agent(
+                expected_agent,
+                comm.as_deref(),
+                argv.as_deref(),
+            ) {
+                return source.process_start_unix_ms(pid).map(|start| (pid, start));
+            }
+        }
+        None
     }
 
     fn agent_status_for_root<S: RuntimeProbeSource + ?Sized>(
@@ -1132,6 +1196,7 @@ mod tests {
         children: HashMap<i32, Vec<i32>>,
         comm: HashMap<i32, String>,
         executables: HashMap<i32, String>,
+        starts: HashMap<i32, u64>,
         cmdline: HashMap<i32, Vec<String>>,
         cwd: HashMap<i32, String>,
         socket_inodes: HashMap<i32, Vec<u64>>,
@@ -1145,6 +1210,104 @@ mod tests {
         cwd_reads: Cell<usize>,
         socket_reads: Cell<usize>,
         listen_reads: Cell<usize>,
+        executable_reads: Cell<usize>,
+    }
+
+    #[test]
+    fn completion_generation_follows_the_owning_agent_and_rejects_missing_or_stale_proof() {
+        let mut source = multi_agent_fixture();
+        source.starts.insert(21, 100);
+        source.starts.insert(31, 200);
+        source.starts.insert(40, 300);
+        let snapshot = multi_agent_snapshot(&source);
+        assert_eq!(
+            snapshot.pane_agent_generations.get(&(1, 7)),
+            Some(&(21, 100))
+        );
+        assert_eq!(
+            snapshot.pane_agent_generations.get(&(1, 8)),
+            Some(&(31, 200))
+        );
+        assert_eq!(
+            snapshot.pane_agent_generations.get(&(1, 9)),
+            Some(&(40, 300))
+        );
+        source.starts.insert(21, 400);
+        let restarted = multi_agent_snapshot(&source);
+        assert_eq!(
+            restarted.pane_agent_generations.get(&(1, 7)),
+            Some(&(21, 400))
+        );
+        source.starts.clear();
+        assert!(multi_agent_snapshot(&source)
+            .pane_agent_generations
+            .is_empty());
+        let failed = RuntimeProbeSnapshot::worker_failure(
+            1_001,
+            &[(1, vec![20, 30, 40])],
+            &[(1, 7, 20), (1, 8, 30), (1, 9, 40)],
+            RuntimeProbeWorkerFailure::Cancelled,
+        )
+        .reconcile(Some(&snapshot));
+        assert!(
+            failed.pane_agent_generations.is_empty(),
+            "stale fallback has no fresh generation authority"
+        );
+    }
+
+    #[test]
+    fn completion_generation_uses_native_pid_through_proxy_and_secret_wrappers() {
+        for (wrapper, argv) in [
+            ("bash", vec!["bash", "/opt/bin/codex-proxy"]),
+            ("infisical", vec!["infisical", "run", "--", "codex"]),
+        ] {
+            let mut source = FakeProbeSource::default();
+            source.children.insert(10, vec![20]);
+            source.children.insert(20, vec![30]);
+            source.comm.insert(10, "zsh".into());
+            source.comm.insert(20, wrapper.into());
+            source.comm.insert(30, "codex".into());
+            source
+                .cmdline
+                .insert(20, argv.into_iter().map(String::from).collect());
+            source.cmdline.insert(30, vec!["/opt/bin/codex".into()]);
+            source.starts.insert(20, 100);
+            source.starts.insert(30, 200);
+            let snapshot = RuntimeProbeSnapshot::build(&source, 1, &[(1, vec![10])], &[(1, 7, 10)]);
+            assert_eq!(
+                snapshot.pane_agents[&(1, 7)].agent_name.as_deref(),
+                Some("codex")
+            );
+            assert_eq!(
+                snapshot.pane_agent_generations.get(&(1, 7)),
+                Some(&(30, 200))
+            );
+            assert!(!agents::native_process_matches_agent(
+                "codex",
+                source.comm.get(&20).map(String::as_str),
+                source.cmdline.get(&20).map(Vec::as_slice),
+            ));
+        }
+    }
+
+    #[test]
+    fn within_build_executable_and_cmdline_reads_are_shared_and_identity_is_required() {
+        let mut source = FakeProbeSource::default();
+        source.comm.insert(42, "codex".into());
+        source
+            .cmdline
+            .insert(42, vec!["codex".into(), "resume".into(), "session".into()]);
+        source.executables.insert(42, "codex".into());
+        let snapshot =
+            RuntimeProbeSnapshot::build(&source, 1, &[(1, vec![42])], &[(1, 1, 42), (1, 2, 42)]);
+        assert_eq!(snapshot.pane_exact_agents.len(), 2);
+        assert_eq!(source.cmdline_reads.get(), 1);
+        assert_eq!(source.executable_reads.get(), 1);
+        source.executables.clear();
+        let snapshot = RuntimeProbeSnapshot::build(&source, 2, &[(1, vec![42])], &[(1, 1, 42)]);
+        assert!(snapshot.pane_exact_agents.is_empty());
+        assert_eq!(source.cmdline_reads.get(), 2);
+        assert_eq!(source.executable_reads.get(), 2);
     }
 
     impl FakeProbeSource {
@@ -1184,8 +1347,21 @@ mod tests {
     }
 
     impl RuntimeProbeSource for FakeProbeSource {
+        fn process_start_unix_ms(&self, pid: i32) -> Option<u64> {
+            self.starts.get(&pid).copied()
+        }
+
         fn verified_executable_name(&self, pid: i32) -> Option<String> {
+            self.executable_reads.set(self.executable_reads.get() + 1);
             self.executables.get(&pid).cloned()
+        }
+        fn verified_executable_with_cmdline(
+            &self,
+            pid: i32,
+            argv: Option<&[String]>,
+        ) -> Option<String> {
+            assert_eq!(argv, self.cmdline.get(&pid).map(Vec::as_slice));
+            self.verified_executable_name(pid)
         }
 
         fn probe_process_root(&self, pid: i32) -> Result<(Vec<i32>, Option<String>), String> {

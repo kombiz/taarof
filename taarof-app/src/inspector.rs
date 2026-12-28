@@ -126,9 +126,7 @@ impl WorkspaceInspector {
         *last = next.clone();
         drop(last);
 
-        while let Some(child) = self.body.first_child() {
-            self.body.remove(&child);
-        }
+        crate::gtk_util::remove_all_children(&self.body);
 
         let Some(data) = next else {
             self.title.set_text("Workspace Inspector");
@@ -1126,6 +1124,7 @@ mod tests {
             repo_root,
             is_worktree: false,
             working_tree_path: None,
+            missing_repo_path: None,
             branch_name: Some("main".into()),
             linked_issue: None,
             env_vars: HashMap::new(),

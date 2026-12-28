@@ -4,14 +4,12 @@ on:
   pull_request:
   push:
     branches:
-      - main
       - kmux
 
-# Pull requests cancel a superseded head; pushes to main and kmux queue and are
-# never cancelled.
+# CI results for an older commit are obsolete once a newer commit arrives.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 # Fork pull requests only need to read this repository. Keep the default token
 # deliberately narrow for every CI job.
@@ -22,16 +20,25 @@ jobs:
   fmt:
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && fromJSON('["ubuntu-latest"]') || fromJSON('["self-hosted","onlyarag-taarof-x64"]') }}
     steps:
+      # Root container jobs (taarof-app, package-linux) share this runner's
+      # workspace. A cancelled build or a post-job step can leave root-owned
+      # files that the runner user cannot delete, which breaks checkout for
+      # every later job here (#101). Reclaim them first. Self-hosted runners
+      # and GitHub-hosted runners both allow passwordless sudo.
+      - name: Reclaim workspace ownership
+        run: |
+          sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" \
+            || echo "::warning::Could not reclaim workspace ownership; checkout may fail on root-owned leftovers (#101)."
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
         with:
           components: rustfmt
 
       - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check agent launcher formatting
         run: cargo fmt --manifest-path agent-launcher/Cargo.toml --check
@@ -46,22 +53,41 @@ jobs:
         run: cargo fmt --manifest-path wasm-sidebar/Cargo.toml --all --check
 
   security:
+    # cargo audit runs directly: it fails on vulnerabilities and prints
+    # warnings (unmaintained, unsound) to the log without failing. The
+    # rustsec/audit-check action failed the job while posting those warnings as
+    # a check run (taarof#94), so no checks: write token is needed here.
+    permissions:
+      contents: read
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && fromJSON('["ubuntu-latest"]') || fromJSON('["self-hosted","onlyarag-taarof-x64"]') }}
     steps:
+      # Root container jobs (taarof-app, package-linux) share this runner's
+      # workspace. A cancelled build or a post-job step can leave root-owned
+      # files that the runner user cannot delete, which breaks checkout for
+      # every later job here (#101). Reclaim them first. Self-hosted runners
+      # and GitHub-hosted runners both allow passwordless sudo.
+      - name: Reclaim workspace ownership
+        run: |
+          sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" \
+            || echo "::warning::Could not reclaim workspace ownership; checkout may fail on root-owned leftovers (#101)."
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-audit
 
       - name: Audit Rust dependencies
-        uses: rustsec/audit-check@v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          working-directory: .
+        run: cargo audit
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@cargo-deny
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-deny
 
       - name: Check Rust dependency policy
         run: cargo deny --manifest-path taarof-app/Cargo.toml check
@@ -70,8 +96,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: taarof-web/package-lock.json
 
       - name: Audit frontend dependencies
         run: npm audit --package-lock-only
@@ -80,6 +104,15 @@ jobs:
   taarof-web:
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && fromJSON('["ubuntu-latest"]') || fromJSON('["self-hosted","onlyarag-taarof-x64"]') }}
     steps:
+      # Root container jobs (taarof-app, package-linux) share this runner's
+      # workspace. A cancelled build or a post-job step can leave root-owned
+      # files that the runner user cannot delete, which breaks checkout for
+      # every later job here (#101). Reclaim them first. Self-hosted runners
+      # and GitHub-hosted runners both allow passwordless sudo.
+      - name: Reclaim workspace ownership
+        run: |
+          sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" \
+            || echo "::warning::Could not reclaim workspace ownership; checkout may fail on root-owned leftovers (#101)."
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -132,8 +165,12 @@ jobs:
             python3 \
             tmux
 
+      # No stored credential: checkout's post step would otherwise rewrite
+      # .git/config as root after the ownership hand-back (#101).
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # The container runs as root over a workspace owned by the runner user.
       # actions/checkout marks it safe under a temporary HOME only; later Git
@@ -142,7 +179,7 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
         with:
           components: clippy
 
@@ -154,7 +191,7 @@ jobs:
           cache-dependency-path: taarof-web/package-lock.json
 
       - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # Integration tests in tests/runtime_smoke.rs rely on taarof-web/dist
       # existing (fallback for the web-asset resolver when TAAROF_WEB_DIST_DIR
@@ -205,9 +242,89 @@ jobs:
       - name: Build taarof-app release binary
         run: cargo build --release --manifest-path taarof-app/Cargo.toml
 
-      - name: Restore host workspace ownership
+      # Stops leftover build processes, then chowns, so a cancel leaves no
+      # root-owned files (#101). Keep it the last step. It is inline, so it
+      # still runs when a cancel stops checkout early. package-linux reuses
+      # it through the YAML anchor.
+      - &hand-back-workspace
+        name: Restore host workspace ownership
         if: always()
-        run: chown -R 1000:1000 "$GITHUB_WORKSPACE"
+        shell: bash
+        run: |
+          # Killing a step's `docker exec` client does not stop what it started
+          # in the container, so after a cancel cargo and rustc keep writing.
+          set -euo pipefail
+
+          # Signalling every process as root on a host would hit the machine.
+          if [[ ! -f /.dockerenv && ! -f /run/.containerenv ]]; then
+            echo "::error::The hand-back only runs inside a job container."
+            exit 1
+          fi
+          workspace="$GITHUB_WORKSPACE"
+          # The runner creates the workspace's parent, so it has the runner's uid.
+          owner="$(stat -c '%u:%g' "$workspace/..")"
+
+          # Never signal PID 1 (the runner's keep-alive) or this shell and its
+          # ancestors: the runner reads this step's exit status through them.
+          declare -A keep=([1]=1)
+          pid=$$
+          while ((pid > 1)) && [[ -z "${keep[$pid]:-}" ]]; do
+            keep[$pid]=1
+            ppid=0
+            while read -r key value; do
+              if [[ "$key" == PPid: ]]; then ppid="$value"; break; fi
+            done 2>/dev/null <"/proc/$pid/status" || true
+            pid="$ppid"
+          done
+
+          # Sets `targets` to every live process not in `keep`. Builtins only,
+          # so the scan never sees a child of its own. Zombies are skipped:
+          # PID 1 does not reap them, and they cannot write.
+          scan() {
+            local dir p line state
+            targets=()
+            for dir in /proc/[0-9]*; do
+              p="${dir#/proc/}"
+              [[ -n "${keep[$p]:-}" ]] && continue
+              read -r line 2>/dev/null <"$dir/stat" || continue
+              state="${line##*) }"
+              state="${state%% *}"
+              [[ "$state" == Z ]] && continue
+              targets+=("$p")
+            done
+          }
+
+          # Signals every target each 0.5 s round, so processes started in the
+          # meantime stop too. Fails if any target is still live at the end.
+          stop_all() {
+            local signal="$1" rounds="$2" i
+            for ((i = 0; i < rounds; i++)); do
+              scan
+              ((${#targets[@]} == 0)) && return 0
+              kill "-$signal" "${targets[@]}" 2>/dev/null || true
+              sleep 0.5
+            done
+            scan
+            ((${#targets[@]} == 0))
+          }
+
+          scan
+          echo "Stopping ${#targets[@]} leftover process(es) before the hand-back."
+          if ! stop_all TERM 20; then
+            echo "::warning::${#targets[@]} process(es) outlived SIGTERM; sending SIGKILL."
+            if ! stop_all KILL 20; then
+              echo "::warning::Still live after SIGKILL: ${targets[*]}."
+            fi
+          fi
+
+          # -h changes symlinks themselves and never follows them out.
+          chown -R -h "$owner" "$workspace"
+          left="$(find "$workspace" ! -user "${owner%%:*}" -print -quit)"
+          if [[ -n "$left" ]]; then
+            echo "::error::Not owned by ${owner} after the hand-back: ${left}"
+            exit 1
+          fi
+          echo "Workspace handed back to ${owner}."
 
   package-linux:
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && fromJSON('["ubuntu-latest"]') || fromJSON('["self-hosted","onlyarag-taarof-x64"]') }}
@@ -237,8 +354,12 @@ jobs:
             libvte-2.91-gtk4-dev \
             pkg-config
 
+      # No stored credential: checkout's post step would otherwise rewrite
+      # .git/config as root after the ownership hand-back (#101).
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # This container step runs as root over a workspace owned by the runner
       # user, so Git rejects the checkout as dubiously owned. actions/checkout
@@ -249,7 +370,7 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
 
       - name: Install Node.js
         uses: actions/setup-node@v4
@@ -259,14 +380,22 @@ jobs:
           cache-dependency-path: taarof-web/package-lock.json
 
       - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Validate Linux packaging
+        env:
+          TAAROF_LAUNCHER_RECEIPT_DIR: ${{ github.workspace }}/dist/launcher-receipts
         run: bash packaging/linux/validate-local-install.sh
 
-      - name: Restore host workspace ownership
+      - name: Retain launcher installation receipts
         if: always()
-        run: chown -R 1000:1000 "$GITHUB_WORKSPACE"
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher-receipts
+          path: dist/launcher-receipts/*.json
+          if-no-files-found: error
+
+      - *hand-back-workspace
 
   # Offline repo-contract suites. These live in mise.toml's `test` task too,
   # but no CI job runs `mise run test`, so they are invoked explicitly here or
@@ -274,10 +403,21 @@ jobs:
   contracts:
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && fromJSON('["ubuntu-latest"]') || fromJSON('["self-hosted","onlyarag-taarof-x64"]') }}
     steps:
+      # Root container jobs (taarof-app, package-linux) share this runner's
+      # workspace. A cancelled build or a post-job step can leave root-owned
+      # files that the runner user cannot delete, which breaks checkout for
+      # every later job here (#101). Reclaim them first. Self-hosted runners
+      # and GitHub-hosted runners both allow passwordless sudo.
+      - name: Reclaim workspace ownership
+        run: |
+          sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" \
+            || echo "::warning::Could not reclaim workspace ownership; checkout may fail on root-owned leftovers (#101)."
       - name: Checkout repository
         uses: actions/checkout@v4
       - name: Validate local HTTP contracts
         run: python3 testing/test_http_contract_docs.py -v
+      - name: Run CLI test suite
+        run: python3 taarof-cli/test_taarof_cli.py -v
       - name: Install shell test dependencies
         run: sudo apt-get update && sudo apt-get install -y zsh fish
       - name: Verify shell integration
@@ -286,16 +426,25 @@ jobs:
   wasm-sidebar:
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && fromJSON('["ubuntu-latest"]') || fromJSON('["self-hosted","onlyarag-taarof-x64"]') }}
     steps:
+      # Root container jobs (taarof-app, package-linux) share this runner's
+      # workspace. A cancelled build or a post-job step can leave root-owned
+      # files that the runner user cannot delete, which breaks checkout for
+      # every later job here (#101). Reclaim them first. Self-hosted runners
+      # and GitHub-hosted runners both allow passwordless sudo.
+      - name: Reclaim workspace ownership
+        run: |
+          sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" \
+            || echo "::warning::Could not reclaim workspace ownership; checkout may fail on root-owned leftovers (#101)."
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
         with:
           targets: wasm32-wasip1
 
       - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build sidebar WASM artifact
         run: cargo build --manifest-path wasm-sidebar/Cargo.toml --target wasm32-wasip1 --target-dir wasm-sidebar/target

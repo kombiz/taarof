@@ -46,7 +46,7 @@ pub(crate) fn agent_activity_transition_payload(
         serde_json::json!({
             "tab_id": tab_id,
             "pane_id": pane_id,
-            "state": crate::agents::turn_lifecycle_label(after),
+            "state": after.activity().as_wire(),
             "source": source,
         })
     })
@@ -71,12 +71,7 @@ pub fn agent_turn_transition(
         return None;
     }
     let state = event.payload.get("state")?.as_str()?;
-    if !matches!(
-        state,
-        "running" | "done" | "waiting-input" | "errored" | "idle"
-    ) {
-        return None;
-    }
+    crate::workspace::AgentActivityState::from_wire(state)?;
     let source = event
         .payload
         .get("source")
@@ -177,6 +172,32 @@ impl EventStore {
         event_type: impl Into<String>,
         payload: serde_json::Value,
     ) -> u64 {
+        self.emit_with_timestamp_and_drop_reporter(
+            ts_unix_ms,
+            event_type,
+            payload,
+            &|message, details| crate::diagnostics::record_event_drop(message, details),
+        )
+    }
+
+    /// Application shutdown supplies bounded diagnostic admission for this
+    /// one emission; ordinary events retain their existing overflow reporter.
+    pub(crate) fn emit_with_drop_reporter(
+        &mut self,
+        event_type: impl Into<String>,
+        payload: serde_json::Value,
+        report_drop: &dyn Fn(String, Option<serde_json::Value>),
+    ) -> u64 {
+        self.emit_with_timestamp_and_drop_reporter(unix_time_ms(), event_type, payload, report_drop)
+    }
+
+    fn emit_with_timestamp_and_drop_reporter(
+        &mut self,
+        ts_unix_ms: u64,
+        event_type: impl Into<String>,
+        payload: serde_json::Value,
+        report_drop: &dyn Fn(String, Option<serde_json::Value>),
+    ) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
 
@@ -212,7 +233,7 @@ impl EventStore {
             let capacity = self.capacity as u64;
             let abnormal_rate_crossed = drops_before < capacity && drops_after >= capacity;
             if episode_start || abnormal_rate_crossed {
-                crate::diagnostics::record_event_drop(
+                report_drop(
                     format!(
                         "event retention overflowed; dropped {} records total from the in-memory ring",
                         self.dropped,
@@ -752,6 +773,28 @@ mod tests {
         let evidence = agent_turn_transition(&event, 8, 3, 5).expect("matching evidence");
         assert_eq!(evidence.state, "waiting-input");
         assert_eq!(evidence.evidence_quality, "degraded-generic");
+    }
+
+    #[test]
+    fn persisted_activity_events_reject_nonhistorical_spellings() {
+        for state in [
+            "working",
+            "waiting_input",
+            "waiting",
+            "needs-input",
+            "error",
+            "Running",
+            " running ",
+            "",
+        ] {
+            let event = EventRecord {
+                seq: 2,
+                ts_unix_ms: 1,
+                event_type: "agent_activity_changed".into(),
+                payload: json!({"tab_id": 3, "pane_id": 4, "state": state}),
+            };
+            assert!(agent_turn_transition(&event, 1, 3, 4).is_none(), "{state}");
+        }
     }
 
     #[test]

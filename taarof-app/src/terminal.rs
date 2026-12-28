@@ -6,6 +6,7 @@
 mod attach;
 mod broadcast;
 mod broker_pty;
+mod observation;
 mod process;
 mod restore;
 mod signals;
@@ -14,10 +15,10 @@ mod splits;
 pub(crate) use self::broker_pty::BrokerHandle;
 
 // Non-test parent code uses these items from submodules.
+pub(crate) use self::attach::poll_dashboard_state;
 pub(crate) use self::attach::resolve_attached_session_pane;
 pub use self::attach::{
     attach_session_async, detach_session_by_name, kill_session_by_name_with_hint_async,
-    poll_dashboard_state,
 };
 use self::broadcast::connect_broadcast_input;
 pub(crate) use self::broadcast::{
@@ -41,9 +42,10 @@ use self::restore::{
     build_restored_pane_tree, build_restored_tab_legend, remote_split_respawn, saved_cwd_to_path,
 };
 pub use self::restore::{
-    plan_restored_spawns, poll_host_status, poll_tmux_metadata, AgentResumeOffer, AutoResumeAgents,
-    PlannedRestoreSpawn, SessionRestoreResumePolicy,
+    plan_restored_spawns, AgentResumeOffer, AutoResumeAgents, PlannedRestoreSpawn,
+    SessionRestoreResumePolicy,
 };
+pub(crate) use self::restore::{poll_host_status, poll_tmux_metadata};
 use self::splits::resolved_target_pane_id;
 pub use self::splits::{
     close_pane, detach_pane, open_split_pane, save_pane_tree_for_tab, split_pane,
@@ -630,6 +632,10 @@ fn local_home() -> String {
     std::env::var("HOME").unwrap_or_default()
 }
 
+pub(crate) fn expand_local_path(path: &str) -> String {
+    expand_leading_tilde(path, &local_home())
+}
+
 pub(crate) fn resolve_file_path(
     m: &FileMatch,
     cwd: Option<&str>,
@@ -772,14 +778,10 @@ fn trim_terminal_link_token_punctuation(text: &str) -> &str {
 }
 
 fn valid_domain_label(label: &str) -> bool {
-    if label.is_empty()
-        || label.starts_with('-')
-        || label.ends_with('-')
-        || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
-        return false;
-    }
-    true
+    !label.is_empty()
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 fn valid_domain_host(host: &str) -> bool {
@@ -1166,7 +1168,7 @@ fn launch_editor(path: &std::path::Path, line: u32, col: Option<u32>) {
     let Some((program, args)) = argv.split_first() else {
         return;
     };
-    let mut command = std::process::Command::new(program);
+    let mut command = crate::child_process::command(program);
     command.args(args);
     if let Err(e) = crate::child_process::spawn_and_reap(&mut command) {
         eprintln!("taarof: failed to launch editor {program:?}: {e}");
@@ -1490,6 +1492,7 @@ fn build_pane_leaf(
         restored_tmux: None,
         restore_unavailable_reason: None,
         location_state: PaneLocationState::default(),
+        location_generation: 0,
         process_state: PaneProcessState::default(),
         current_task: None,
         restored_agent_session: None,
@@ -2120,7 +2123,27 @@ pub(crate) fn is_remote_host(host: Option<&str>) -> bool {
 /// Shorten a path for display: replace $HOME with ~, take last 2 components if long.
 fn shorten_path(path: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
-    let display = if !home.is_empty() && path.starts_with(&home) {
+    shorten_path_with_home(path, &home)
+}
+
+fn shorten_path_with_home(path: &str, home: &str) -> String {
+    let home = if home == "/" {
+        home
+    } else {
+        home.trim_end_matches('/')
+    };
+    let display = if home == "/" && path.starts_with('/') {
+        if path == "/" {
+            "~".to_string()
+        } else {
+            format!("~{path}")
+        }
+    } else if !home.is_empty()
+        && (path == home
+            || path
+                .strip_prefix(home)
+                .is_some_and(|rest| rest.starts_with('/')))
+    {
         format!("~{}", &path[home.len()..])
     } else {
         path.to_string()
@@ -2136,6 +2159,37 @@ fn shorten_path(path: &str) -> String {
     } else {
         display
     }
+}
+
+#[test]
+fn shorten_path_respects_home_separator_boundary() {
+    assert_eq!(shorten_path_with_home("/home/laddy", "/home/laddy"), "~");
+    assert_eq!(
+        shorten_path_with_home("/home/laddy/code", "/home/laddy"),
+        "~/code"
+    );
+    assert_eq!(
+        shorten_path_with_home("/home/laddyfoo", "/home/laddy"),
+        "/home/laddyfoo"
+    );
+    assert_eq!(
+        shorten_path_with_home("/home/laddy/code", "/home/laddy/"),
+        "~/code"
+    );
+    assert_eq!(shorten_path_with_home("/home/laddy", ""), "/home/laddy");
+    assert_eq!(
+        shorten_path_with_home("/var/log", "/home/laddy"),
+        "/var/log"
+    );
+    assert_eq!(shorten_path_with_home("/", "/"), "~");
+    assert_eq!(shorten_path_with_home("/tmp", "/"), "~/tmp");
+    assert_eq!(
+        shorten_path_with_home(
+            "/home/laddy/a-very-long-directory-name/code/src",
+            "/home/laddy"
+        ),
+        "…/code/src"
+    );
 }
 
 /// Format hostname + path for sidebar display.
@@ -2223,13 +2277,6 @@ pub(crate) fn terminal_location_metadata(
     location_metadata_from_terminal_state(cwd_uri.as_deref(), title.as_deref())
 }
 
-fn unix_time_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 fn cache_pane_location(
     state: &Rc<RefCell<AppState>>,
     tab_id: u32,
@@ -2238,14 +2285,8 @@ fn cache_pane_location(
     cwd_host: Option<String>,
 ) {
     let mut st = state.borrow_mut();
-    if let Some(tab) = st.find_tab_mut(tab_id) {
-        if let Some(leaf) = tab.panes.leaf_mut(pane_id) {
-            leaf.location_state = PaneLocationState {
-                cwd,
-                cwd_host,
-                updated_at_unix_ms: Some(unix_time_ms()),
-            };
-        }
+    if let Some(leaf) = st.leaf_mut(tab_id, pane_id) {
+        leaf.update_location_cache(cwd, cwd_host);
     }
 }
 
@@ -2728,9 +2769,7 @@ fn focus_menu_target_pane(
     {
         let mut st = state.borrow_mut();
         let _ = st.activate_tab(tab_id);
-        if let Some(tab) = st.find_tab_mut(tab_id) {
-            tab.focused_pane_id = pane_id;
-        }
+        st.set_focused_pane(tab_id, pane_id);
     }
     terminal.grab_focus();
 }
@@ -3238,7 +3277,7 @@ pub fn focus_pane_in_direction(
             return false;
         };
         let terminal = leaf.terminal.clone();
-        tab.focused_pane_id = target_id;
+        st.set_focused_pane(tab_id, target_id);
         terminal
     };
 
@@ -3450,8 +3489,8 @@ pub fn materialize_pending_tab(
             return false;
         };
         *tab.panes = panes;
-        tab.focused_pane_id = focused_pane_id;
         tab.next_pane_id = next_pane_id;
+        st.set_focused_pane(tab_id, focused_pane_id);
     }
 
     let stack_name = tab_root_widget_name(tab_id);
@@ -3550,10 +3589,8 @@ pub fn create_terminal(
     // Set tmux_backing on the leaf after spawn
     if let Some(backing) = tmux_backing {
         let mut st = state.borrow_mut();
-        if let Some(tab) = st.find_tab_mut(tab_id) {
-            if let Some(leaf) = tab.panes.leaf_mut(pane_id) {
-                leaf.tmux_backing = Some(backing);
-            }
+        if let Some(leaf) = st.leaf_mut(tab_id, pane_id) {
+            leaf.tmux_backing = Some(backing);
         }
     }
 
@@ -3615,10 +3652,8 @@ fn create_tmux_terminal_with_callback(
 
     if let Some(backing) = tmux_backing {
         let mut st = state.borrow_mut();
-        if let Some(tab) = st.find_tab_mut(tab_id) {
-            if let Some(leaf) = tab.panes.leaf_mut(pane_id) {
-                leaf.tmux_backing = Some(backing);
-            }
+        if let Some(leaf) = st.leaf_mut(tab_id, pane_id) {
+            leaf.tmux_backing = Some(backing);
         }
     }
 
@@ -3863,8 +3898,201 @@ mod tests {
     use crate::{AppState, BroadcastScope};
     use std::ffi::{c_void, CString};
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    #[ignore = "requires an owned GTK display (xvfb-run)"]
+    fn appstate_leaf_mut_targets_split_leaf_and_releases_borrow() {
+        let _glib_guard = crate::glib_main_context_test_guard();
+        gtk::init().expect("owned GTK display");
+        let leaf = |id| {
+            PaneNode::Leaf(super::build_pane_leaf(
+                id,
+                &vte::Terminal::new(),
+                &gtk::Box::new(gtk::Orientation::Vertical, 0),
+                None,
+            ))
+        };
+        let runtime = crate::RuntimeHandle::new();
+        let state = runtime.shared_state();
+        let tab_id = runtime.register_terminal_tab(crate::runtime::TerminalTabRegistration {
+            name: "leaf composition".into(),
+            panes: Box::new(PaneNode::Split {
+                direction: crate::pane::SplitDirection::Horizontal,
+                first: Box::new(leaf(7)),
+                second: Box::new(leaf(8)),
+                widget: gtk::Paned::new(gtk::Orientation::Horizontal),
+            }),
+            focused_pane_id: 7,
+            next_pane_id: 9,
+            close_on_exit: false,
+            respawn_on_exit: None,
+        });
+        state.borrow_mut().create_workspace("away", None);
+        {
+            let mut st = state.borrow_mut();
+            assert!(st.leaf_mut(u32::MAX, 7).is_none());
+            assert!(st.leaf_mut(tab_id, 99).is_none());
+            st.leaf_mut(tab_id, 8).unwrap().was_busy = true;
+            let tab = st.find_tab_mut(tab_id).unwrap();
+            assert!(!tab.panes.leaf(7).unwrap().was_busy);
+            assert!(tab.panes.leaf(8).unwrap().was_busy);
+            assert_eq!(tab.focused_pane_id, 7);
+        }
+        assert!(state.try_borrow_mut().is_ok());
+        super::cache_pane_location(&state, tab_id, 8, Some("/d21a".into()), None);
+        assert!(state.try_borrow_mut().is_ok());
+        let st = state.borrow();
+        let tab = st.find_tab(tab_id).unwrap().1;
+        assert_eq!(
+            tab.panes.leaf(8).unwrap().location_state.cwd.as_deref(),
+            Some("/d21a")
+        );
+        assert!(tab.panes.leaf(7).unwrap().location_state.cwd.is_none());
+        assert_eq!(tab.focused_pane_id, 7);
+    }
+
+    #[test]
+    #[ignore = "requires an owned GTK display (xvfb-run)"]
+    fn task_discovery_terminal_viewer_gtk_lifecycle() {
+        let _glib_guard = crate::glib_main_context_test_guard();
+        let _cache_guard = crate::mise::task_discovery_test_guard();
+        gtk::init().expect("owned GTK display");
+        crate::mise::clear_task_discovery_cache_for_test();
+        let first_terminal = vte::Terminal::new();
+        let second_terminal = vte::Terminal::new();
+        let first = super::build_pane_leaf(
+            7,
+            &first_terminal,
+            &gtk::Box::new(gtk::Orientation::Vertical, 0),
+            None,
+        );
+        let second = super::build_pane_leaf(
+            8,
+            &second_terminal,
+            &gtk::Box::new(gtk::Orientation::Vertical, 0),
+            None,
+        );
+        let runtime = crate::RuntimeHandle::new();
+        let state = runtime.shared_state();
+        let tab_id = runtime.register_terminal_tab(crate::runtime::TerminalTabRegistration {
+            name: "identity".into(),
+            panes: Box::new(PaneNode::Split {
+                direction: crate::pane::SplitDirection::Horizontal,
+                first: Box::new(PaneNode::Leaf(first)),
+                second: Box::new(PaneNode::Leaf(second)),
+                widget: gtk::Paned::new(gtk::Orientation::Horizontal),
+            }),
+            focused_pane_id: 7,
+            next_pane_id: 9,
+            close_on_exit: false,
+            respawn_on_exit: None,
+        });
+        state.borrow_mut().activate_tab(tab_id).unwrap();
+        let target = crate::mise::DiscoveryTarget::Local {
+            cwd: "/d13b-viewer".into(),
+            binary_path: None,
+        };
+        let context = glib::MainContext::default();
+        let drain = || {
+            while context.pending() {
+                context.iteration(false);
+            }
+        };
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let subscribe = || {
+            crate::mise::set_pending_task_discovery_for_test(&target);
+            let identity =
+                crate::mise::TaskViewerIdentity::for_tab(&state.borrow(), tab_id).unwrap();
+            let calls = calls.clone();
+            crate::mise::subscribe_task_discovery_for_viewer(&state, identity, &target, move |_| {
+                calls.set(calls.get() + 1)
+            })
+        };
+
+        super::cache_pane_location(&state, tab_id, 7, Some("/A".into()), Some("host-a".into()));
+        let subscription = subscribe();
+        super::cache_pane_location(&state, tab_id, 7, Some("/B".into()), Some("host-a".into()));
+        super::cache_pane_location(&state, tab_id, 7, Some("/A".into()), Some("host-a".into()));
+        crate::mise::complete_current_task_discovery_for_test(&target, Ok(Vec::new()));
+        drain();
+        assert_eq!(calls.get(), 0, "cwd away/back rejects old completion");
+        drop(subscription);
+
+        let subscription = subscribe();
+        super::cache_pane_location(&state, tab_id, 7, Some("/A".into()), Some("host-b".into()));
+        super::cache_pane_location(&state, tab_id, 7, Some("/A".into()), Some("host-a".into()));
+        crate::mise::complete_current_task_discovery_for_test(&target, Ok(Vec::new()));
+        drain();
+        assert_eq!(calls.get(), 0, "host away/back rejects old completion");
+        drop(subscription);
+
+        let subscription = subscribe();
+        super::focus_menu_target_pane(&state, tab_id, 8, &second_terminal);
+        super::focus_menu_target_pane(&state, tab_id, 7, &first_terminal);
+        crate::mise::complete_current_task_discovery_for_test(&target, Ok(Vec::new()));
+        drain();
+        assert_eq!(
+            calls.get(),
+            0,
+            "context-menu direct runtime bypass advances identity"
+        );
+        drop(subscription);
+
+        let subscription = subscribe();
+        assert!(crate::views::jump_to_attention_target(
+            &mut state.borrow_mut(),
+            tab_id,
+            8
+        ));
+        assert!(crate::views::jump_to_attention_target(
+            &mut state.borrow_mut(),
+            tab_id,
+            7
+        ));
+        crate::mise::complete_current_task_discovery_for_test(&target, Ok(Vec::new()));
+        drain();
+        assert_eq!(
+            calls.get(),
+            0,
+            "attention direct runtime bypass advances identity"
+        );
+        drop(subscription);
+
+        let subscription = subscribe();
+        let generation = state
+            .borrow()
+            .find_tab(tab_id)
+            .unwrap()
+            .1
+            .panes
+            .leaf(7)
+            .unwrap()
+            .location_generation;
+        super::cache_pane_location(&state, tab_id, 7, Some("/A".into()), Some("host-a".into()));
+        super::focus_menu_target_pane(&state, tab_id, 7, &first_terminal);
+        assert_eq!(
+            state
+                .borrow()
+                .find_tab(tab_id)
+                .unwrap()
+                .1
+                .panes
+                .leaf(7)
+                .unwrap()
+                .location_generation,
+            generation
+        );
+        crate::mise::complete_current_task_discovery_for_test(&target, Ok(Vec::new()));
+        drain();
+        assert_eq!(
+            calls.get(),
+            1,
+            "timestamp-only refresh and same-pane focus preserve viewer"
+        );
+        drop(subscription);
+        assert_eq!(crate::mise::task_subscriber_count_for_test(), 0);
+    }
 
     fn detached_poll_snapshot(
         state: &AppState,
@@ -4063,6 +4291,72 @@ mod tests {
     }
 
     #[test]
+    fn probe_transition_writer_preserves_event_and_persistence_order_after_borrow_release() {
+        use crate::diagnostics::probe_writer::ProbeWriter;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let state = Rc::new(RefCell::new(AppState::new()));
+        let (entered, waiting) = mpsc::channel();
+        let (release, barrier) = mpsc::channel();
+        let (written, observed) = mpsc::channel();
+        let mut first = true;
+        let writer = ProbeWriter::start(2, move |record| {
+            if first {
+                first = false;
+                entered.send(()).unwrap();
+                barrier.recv().unwrap();
+            }
+            written.send(record).unwrap();
+            Ok(())
+        });
+        let baseline = state.borrow().event_store.len();
+        for (previous, current) in [
+            (ProbeState::Ok, ProbeState::Error),
+            (ProbeState::Error, ProbeState::Ok),
+        ] {
+            let diagnostic = {
+                let mut st = state.borrow_mut();
+                emit_probe_transition_event(
+                    &mut st,
+                    "host-status",
+                    serde_json::json!({"workspace_id": 1}),
+                    &ProbeTransition { previous, current },
+                    Some("timeout"),
+                )
+            }
+            .expect("transition diagnostic");
+            assert!(
+                state.try_borrow_mut().is_ok(),
+                "borrow must be released before enqueue"
+            );
+            assert!(writer.enqueue(diagnostic));
+            if current == ProbeState::Error {
+                waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+        }
+        let events = state.borrow().event_store.entries();
+        assert_eq!(events.len(), baseline + 2);
+        assert_eq!(events[baseline].payload["state"], "error");
+        assert_eq!(events[baseline + 1].payload["state"], "ok");
+        release.send(()).unwrap();
+        let outcome = writer.shutdown(Duration::from_secs(2)).unwrap();
+        assert!(outcome.completed);
+        assert_eq!((outcome.dropped, outcome.failed), (0, 0));
+        let failure = observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        let recovery = observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            (failure.category.as_str(), failure.action.as_str()),
+            ("probe_failure", "host-status")
+        );
+        assert_eq!(
+            (recovery.category.as_str(), recovery.action.as_str()),
+            ("lifecycle", "probe-recovered")
+        );
+    }
+
+    #[test]
     fn probe_transition_events_are_recorded_for_degraded_changes() {
         let mut state = AppState::new();
         let transition = ProbeTransition {
@@ -4070,7 +4364,7 @@ mod tests {
             current: ProbeState::Stale,
         };
 
-        emit_probe_transition_event(
+        let _ = emit_probe_transition_event(
             &mut state,
             "tmux-pane-info",
             serde_json::json!({ "tab_id": 7, "pane_id": 3 }),
@@ -4100,7 +4394,7 @@ mod tests {
             current: ProbeState::Ok,
         };
 
-        emit_probe_transition_event(
+        let _ = emit_probe_transition_event(
             &mut state,
             "host-status",
             serde_json::json!({ "workspace_id": 1 }),
@@ -4120,7 +4414,7 @@ mod tests {
             current: ProbeState::Stale,
         };
 
-        emit_probe_transition_event(
+        let _ = emit_probe_transition_event(
             &mut state,
             "dashboard-state",
             serde_json::json!({ "dashboard_targets": 2 }),
@@ -4191,7 +4485,7 @@ mod tests {
         let mut state = AppState::new();
         let poll_context = state.begin_dashboard_poll(&[]);
 
-        apply_dashboard_poll_results(
+        let _ = apply_dashboard_poll_results(
             &mut state,
             DashboardPollOutcome {
                 current_commands: &std::collections::HashMap::new(),
@@ -4252,7 +4546,7 @@ mod tests {
             crate::dashboard::detached_session_command_key(&TmuxTarget::Local, local_name);
         let poll_context = state.begin_dashboard_poll(&[TmuxTarget::Local, remote_target.clone()]);
 
-        apply_dashboard_poll_results(
+        let _ = apply_dashboard_poll_results(
             &mut state,
             DashboardPollOutcome {
                 current_commands: &std::collections::HashMap::new(),
@@ -4330,7 +4624,7 @@ mod tests {
             crate::dashboard::detached_session_command_key(&TmuxTarget::Local, missing_name);
         let poll_context = state.begin_dashboard_poll(&[TmuxTarget::Local]);
 
-        apply_dashboard_poll_results(
+        let _ = apply_dashboard_poll_results(
             &mut state,
             DashboardPollOutcome {
                 current_commands: &std::collections::HashMap::new(),
@@ -4389,7 +4683,7 @@ mod tests {
         let polled_detached_sessions = detached_poll_snapshot(&state);
         let poll_context = state.begin_dashboard_poll(std::slice::from_ref(&remote_target));
 
-        apply_dashboard_poll_results(
+        let _ = apply_dashboard_poll_results(
             &mut state,
             DashboardPollOutcome {
                 current_commands: &std::collections::HashMap::new(),
@@ -4450,7 +4744,7 @@ mod tests {
             finished: false,
         }];
 
-        apply_dashboard_poll_results(
+        let _ = apply_dashboard_poll_results(
             &mut state,
             DashboardPollOutcome {
                 current_commands: &current_commands,
@@ -4506,7 +4800,7 @@ mod tests {
         let polled_detached_sessions = detached_poll_snapshot(&state);
         let poll_context = state.begin_dashboard_poll(&[TmuxTarget::Local]);
 
-        apply_dashboard_poll_results(
+        let _ = apply_dashboard_poll_results(
             &mut state,
             DashboardPollOutcome {
                 current_commands: &std::collections::HashMap::new(),
@@ -4562,7 +4856,7 @@ mod tests {
         let poll_context = state.begin_dashboard_poll(&[TmuxTarget::Local, remote_target.clone()]);
 
         state.invalidate_dashboard_session_snapshot(&TmuxTarget::Local, local_name);
-        apply_dashboard_poll_results(
+        let _ = apply_dashboard_poll_results(
             &mut state,
             DashboardPollOutcome {
                 current_commands: &std::collections::HashMap::new(),
@@ -4633,7 +4927,7 @@ mod tests {
 
         state.detached_sessions.clear();
         state.invalidate_dashboard_session_snapshot(&TmuxTarget::Local, session_name);
-        apply_dashboard_poll_results(
+        let _ = apply_dashboard_poll_results(
             &mut state,
             DashboardPollOutcome {
                 current_commands: &std::collections::HashMap::new(),
@@ -4663,7 +4957,7 @@ mod tests {
         let older_poll = state.begin_dashboard_poll(&[TmuxTarget::Local]);
         let newer_poll = state.begin_dashboard_poll(&[TmuxTarget::Local]);
 
-        apply_dashboard_poll_results(
+        let _ = apply_dashboard_poll_results(
             &mut state,
             DashboardPollOutcome {
                 current_commands: &std::collections::HashMap::new(),
@@ -4677,7 +4971,7 @@ mod tests {
                 poll_context: &newer_poll,
             },
         );
-        apply_dashboard_poll_results(
+        let _ = apply_dashboard_poll_results(
             &mut state,
             DashboardPollOutcome {
                 current_commands: &std::collections::HashMap::new(),
@@ -4725,7 +5019,7 @@ mod tests {
         assert_eq!(targets, vec![crate::tmux::TmuxTarget::Local]);
         let poll_context = state.begin_dashboard_poll(&targets);
 
-        apply_dashboard_poll_results(
+        let _ = apply_dashboard_poll_results(
             &mut state,
             DashboardPollOutcome {
                 current_commands: &std::collections::HashMap::new(),
@@ -5782,6 +6076,31 @@ mod tests {
     }
 
     #[test]
+    fn termprop_activity_parser_pins_every_state_and_alias() {
+        for (wire, expected) in [
+            ("idle", AgentActivityState::Idle),
+            ("running", AgentActivityState::Running),
+            ("waiting-input", AgentActivityState::WaitingInput),
+            ("waiting", AgentActivityState::WaitingInput),
+            ("needs-input", AgentActivityState::WaitingInput),
+            ("errored", AgentActivityState::Errored),
+            ("error", AgentActivityState::Errored),
+            ("done", AgentActivityState::Done),
+        ] {
+            assert_eq!(parse_termprop_activity_state(Some(wire)), Some(expected));
+            let tolerant = format!("\t{}\n", wire.to_ascii_uppercase());
+            assert_eq!(
+                parse_termprop_activity_state(Some(&tolerant)),
+                Some(expected)
+            );
+        }
+        for wire in ["working", "waiting_input", "thinking", "", "   "] {
+            assert_eq!(parse_termprop_activity_state(Some(wire)), None);
+        }
+        assert_eq!(parse_termprop_activity_state(None), None);
+    }
+
+    #[test]
     fn test_is_taarof_activity_termprop_matches_phase_three_props() {
         assert!(is_taarof_activity_termprop("vte.ext.taarof.agent.state"));
         assert!(is_taarof_activity_termprop("vte.ext.taarof.agent.text"));
@@ -6625,7 +6944,7 @@ mod tests {
             .expect("confirmed missing is an authoritative close");
         {
             let mut st = state.borrow_mut();
-            apply_dashboard_poll_results(
+            let _ = apply_dashboard_poll_results(
                 &mut st,
                 DashboardPollOutcome {
                     current_commands: &std::collections::HashMap::new(),
@@ -7175,7 +7494,7 @@ mod tests {
     }
 
     fn run_git_quiet(cwd: &Path, args: &[&str]) {
-        let output = Command::new("git")
+        let output = crate::child_process::command("git")
             .args(args)
             .current_dir(cwd)
             .output()

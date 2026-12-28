@@ -63,7 +63,7 @@ const CONTINUITY_OPTION: &str = "@taarof-continuity-id";
 pub const EXACT_ATTACH_UNAVAILABLE_REASON: &str =
     "Reattach unavailable: the exact saved tmux target no longer exists.";
 
-const PANE_INFO_SEPARATOR: &str = "__TAAROF_PANE_INFO_V1__";
+pub(crate) const PANE_INFO_SEPARATOR: &str = "__TAAROF_PANE_INFO_V1__";
 const LEGACY_PANE_INFO_SEPARATOR: &str = "\u{1f}";
 
 /// Generate a tmux session name from prefix, workspace, tab_id, and pane_id.
@@ -140,7 +140,7 @@ pub(crate) fn wrap_for_target_noninteractive(
     }
 }
 
-fn quote_remote_shell_arg(arg: String) -> String {
+pub(crate) fn quote_remote_shell_arg(arg: String) -> String {
     if arg.is_empty() {
         return "''".to_string();
     }
@@ -198,7 +198,7 @@ fn create_attach_command_with_continuity_id(
         args.push(dir.to_string());
     }
     if let Some(continuity_id) = continuity_id {
-        let escaped_name = agent_session_core::legacy::shell_escape(name);
+        let escaped_name = agent_session_core::discovery::shell_escape(name);
         args.extend([
             TMUX_COMMAND_SEPARATOR.to_string(),
             "if-shell".to_string(),
@@ -311,7 +311,7 @@ pub fn resize_backing_command(
     cols: u32,
     rows: u32,
 ) -> Vec<String> {
-    let escaped_name = agent_session_core::legacy::shell_escape(&backing.session_name);
+    let escaped_name = agent_session_core::discovery::shell_escape(&backing.session_name);
     exact_backing_mutation_command(
         backing,
         format!("resize-pane -t {escaped_name} -x {cols} -y {rows}"),
@@ -321,8 +321,8 @@ pub fn resize_backing_command(
 }
 
 pub fn send_keys_backing_command(backing: &crate::pane::TmuxBacking, keys: &str) -> Vec<String> {
-    let escaped_name = agent_session_core::legacy::shell_escape(&backing.session_name);
-    let escaped_keys = agent_session_core::legacy::shell_escape(keys);
+    let escaped_name = agent_session_core::discovery::shell_escape(&backing.session_name);
+    let escaped_keys = agent_session_core::discovery::shell_escape(keys);
     exact_backing_mutation_command(
         backing,
         format!("send-keys -t {escaped_name} -l {escaped_keys}"),
@@ -495,6 +495,54 @@ pub fn pane_info_command(target: &TmuxTarget, session_name: &str) -> Vec<String>
     wrap_for_target_noninteractive(target, args)
 }
 
+/// List all panes once; the active pane of the active window matches a
+/// session-targeted display-message. Keep routing fields outside the eight-field payload.
+pub(crate) fn list_panes_info_command(target: &TmuxTarget) -> Vec<String> {
+    let format = format!(
+        "#{{session_name}}{sep}#{{window_active}}{sep}#{{pane_active}}{sep}#{{pane_current_command}}{sep}#{{pane_current_path}}{sep}#{{pane_pid}}{sep}#{{pane_width}}{sep}#{{pane_height}}{sep}#{{session_id}}{sep}#{{session_created}}{sep}#{{@taarof-continuity-id}}",
+        sep = PANE_INFO_SEPARATOR,
+    );
+    wrap_for_target_noninteractive(
+        target,
+        vec![
+            "tmux".into(),
+            "list-panes".into(),
+            "-a".into(),
+            "-F".into(),
+            format,
+        ],
+    )
+}
+
+pub(crate) fn parse_selected_pane_info(
+    output: &str,
+    session: &str,
+) -> Result<TmuxPaneInfo, String> {
+    let mut selected = None;
+    for line in output.lines() {
+        let mut fields = line.splitn(4, PANE_INFO_SEPARATOR);
+        if fields.next() != Some(session) {
+            continue;
+        }
+        let window = fields.next();
+        let pane = fields.next();
+        if !matches!(window, Some("0" | "1")) || !matches!(pane, Some("0" | "1")) {
+            return Err("tmux pane probe returned invalid selection metadata".into());
+        }
+        if window != Some("1") || pane != Some("1") {
+            continue;
+        }
+        let info = fields
+            .next()
+            .and_then(parse_pane_info)
+            .ok_or_else(|| "tmux pane probe returned invalid metadata".to_string())?;
+        if selected.replace(info).is_some() {
+            return Err("tmux pane probe returned ambiguous selected pane".into());
+        }
+    }
+    selected.ok_or_else(|| "tmux selected pane is missing".into())
+}
+
 /// Information about a tmux session.
 #[derive(Debug, PartialEq, Eq)]
 #[cfg(test)]
@@ -635,7 +683,7 @@ pub fn exact_attach_command(
         return None;
     }
     let condition = exact_generation_condition(session_id, session_created, continuity_id)?;
-    let escaped_name = agent_session_core::legacy::shell_escape(session_name);
+    let escaped_name = agent_session_core::discovery::shell_escape(session_name);
     let tmux_args = vec![
         "tmux".to_string(),
         "if-shell".to_string(),
@@ -683,7 +731,7 @@ pub fn exact_kill_session_command(
         return None;
     }
     let condition = exact_generation_condition(session_id, session_created, continuity_id)?;
-    let escaped_name = agent_session_core::legacy::shell_escape(session_name);
+    let escaped_name = agent_session_core::discovery::shell_escape(session_name);
     Some(wrap_for_target_noninteractive(
         target,
         vec![
@@ -839,181 +887,11 @@ fn capture_pane_snapshot_with_runner(
 }
 
 fn run_tmux_command_sync_result(argv: &[String]) -> Result<String, String> {
-    if argv.is_empty() {
-        crate::diagnostics::record_command_failure(
-            "http",
-            "tmux-command",
-            "refused to run an empty tmux command argv",
-            None,
-        );
-        return Err("command argv was empty".to_string());
-    }
-
-    // Reaped by the try_wait() loop below, which also drains the pipes.
-    #[allow(clippy::disallowed_methods)]
-    let mut child = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            crate::diagnostics::record_command_failure(
-                "http",
-                "tmux-command",
-                format!("failed to spawn tmux-related command {}", argv[0]),
-                Some(serde_json::json!({
-                    "argv": argv,
-                    "error": error.to_string(),
-                })),
-            );
-            format!("failed to spawn command: {error}")
-        })?;
-
-    let stdout = child.stdout.take().ok_or_else(|| {
-        let _ = child.kill();
-        let _ = child.wait();
-        "failed to capture command stdout".to_string()
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
-        let _ = child.kill();
-        let _ = child.wait();
-        "failed to capture command stderr".to_string()
-    })?;
-    let mut stdout_reader = Some(read_command_pipe(stdout));
-    let mut stderr_reader = Some(read_command_pipe(stderr));
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = collect_command_pipe(
-                    stdout_reader.take().expect("stdout reader should exist"),
-                    "stdout",
-                    argv,
-                )?;
-                let stderr = collect_command_pipe(
-                    stderr_reader.take().expect("stderr reader should exist"),
-                    "stderr",
-                    argv,
-                )?;
-                let stdout = String::from_utf8_lossy(&stdout).into_owned();
-                let stderr = String::from_utf8_lossy(&stderr).into_owned();
-                let trimmed_stderr = stderr.trim();
-
-                if !status.success() {
-                    let error = if trimmed_stderr.is_empty() {
-                        format!("command exited with status {status}")
-                    } else {
-                        format!("command exited with status {status}: {trimmed_stderr}")
-                    };
-                    crate::diagnostics::record_command_failure(
-                        "http",
-                        "tmux-command",
-                        format!("tmux-related command {} exited unsuccessfully", argv[0]),
-                        Some(serde_json::json!({
-                            "argv": argv,
-                            "status": status.to_string(),
-                            "exit_code": status.code(),
-                            "stderr": if trimmed_stderr.is_empty() {
-                                None::<String>
-                            } else {
-                                Some(trimmed_stderr.to_string())
-                            },
-                        })),
-                    );
-                    return Err(error);
-                }
-
-                return Ok(stdout);
-            }
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                cleanup_command_process(&mut child, stdout_reader.take(), stderr_reader.take());
-                crate::diagnostics::record_command_failure(
-                    "http",
-                    "tmux-command",
-                    format!("tmux-related command {} timed out", argv[0]),
-                    Some(serde_json::json!({
-                        "argv": argv,
-                        "timeout_secs": 10,
-                    })),
-                );
-                return Err("command timed out after 10s".to_string());
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            Err(error) => {
-                cleanup_command_process(&mut child, stdout_reader.take(), stderr_reader.take());
-                crate::diagnostics::record_command_failure(
-                    "http",
-                    "tmux-command",
-                    format!("failed while waiting for tmux-related command {}", argv[0]),
-                    Some(serde_json::json!({
-                        "argv": argv,
-                        "error": error.to_string(),
-                    })),
-                );
-                return Err(format!("failed to wait for command: {error}"));
-            }
-        }
-    }
-}
-
-fn cleanup_command_process(
-    child: &mut std::process::Child,
-    stdout_reader: Option<std::thread::JoinHandle<Result<Vec<u8>, String>>>,
-    stderr_reader: Option<std::thread::JoinHandle<Result<Vec<u8>, String>>>,
-) {
-    let _ = child.kill();
-    let _ = child.wait();
-    if let Some(reader) = stdout_reader {
-        let _ = reader.join();
-    }
-    if let Some(reader) = stderr_reader {
-        let _ = reader.join();
-    }
-}
-
-fn read_command_pipe<R>(mut pipe: R) -> std::thread::JoinHandle<Result<Vec<u8>, String>>
-where
-    R: std::io::Read + Send + 'static,
-{
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        pipe.read_to_end(&mut bytes)
-            .map_err(|error| format!("failed to read command output: {error}"))?;
-        Ok(bytes)
-    })
-}
-
-fn collect_command_pipe(
-    reader: std::thread::JoinHandle<Result<Vec<u8>, String>>,
-    stream_name: &str,
-    argv: &[String],
-) -> Result<Vec<u8>, String> {
-    reader
-        .join()
-        .map_err(|_| {
-            crate::diagnostics::record_command_failure(
-                "http",
-                "tmux-command",
-                format!("failed to join tmux-related command {stream_name} reader"),
-                Some(serde_json::json!({
-                    "argv": argv,
-                })),
-            );
-            format!("failed to collect command {stream_name}")
-        })?
-        .map_err(|error| {
-            crate::diagnostics::record_command_failure(
-                "http",
-                "tmux-command",
-                format!("failed to read tmux-related command {stream_name}"),
-                Some(serde_json::json!({
-                    "argv": argv,
-                    "error": error,
-                })),
-            );
-            format!("failed to collect command {stream_name}")
-        })
+    crate::tmux_process::result(
+        crate::tmux_process::run(argv, std::time::Duration::from_secs(10)),
+        argv,
+        Some("tmux"),
+    )
 }
 
 /// Stable identity for one coalescible tmux operation. The key is deliberately
@@ -1090,92 +968,13 @@ impl TmuxCommandAdapter for ProcessTmuxAdapter {
 }
 
 fn run_process_tmux_command(argv: &[String], timeout: std::time::Duration) -> TmuxCommandOutcome {
-    if argv.is_empty() {
-        return TmuxCommandOutcome {
-            success: false,
-            status: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            error: Some("command argv was empty".to_string()),
-        };
-    }
-
-    let mut command = std::process::Command::new(&argv[0]);
-    command
-        .args(&argv[1..])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    crate::child_env::prepare_child_command(&mut command, &[]);
-    // The bounded wait below owns and reaps the child on every path.
-    #[allow(clippy::disallowed_methods)]
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            return TmuxCommandOutcome {
-                success: false,
-                status: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                error: Some(format!("failed to spawn command: {error}")),
-            };
-        }
-    };
-    let stdout_reader = child.stdout.take().map(read_command_pipe);
-    let stderr_reader = child.stderr.take().map(read_command_pipe);
-    let deadline = std::time::Instant::now() + timeout;
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = stdout_reader
-                    .map(|reader| collect_command_pipe(reader, "stdout", argv))
-                    .transpose();
-                let stderr = stderr_reader
-                    .map(|reader| collect_command_pipe(reader, "stderr", argv))
-                    .transpose();
-                return match (stdout, stderr) {
-                    (Ok(stdout), Ok(stderr)) => TmuxCommandOutcome {
-                        success: status.success(),
-                        status: Some(status.to_string()),
-                        stdout: String::from_utf8_lossy(&stdout.unwrap_or_default()).into_owned(),
-                        stderr: String::from_utf8_lossy(&stderr.unwrap_or_default()).into_owned(),
-                        error: None,
-                    },
-                    (Err(error), _) | (_, Err(error)) => TmuxCommandOutcome {
-                        success: false,
-                        status: Some(status.to_string()),
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        error: Some(error),
-                    },
-                };
-            }
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                cleanup_command_process(&mut child, stdout_reader, stderr_reader);
-                return TmuxCommandOutcome {
-                    success: false,
-                    status: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    error: Some(format!(
-                        "command timed out after {:.3}s",
-                        timeout.as_secs_f64()
-                    )),
-                };
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            Err(error) => {
-                cleanup_command_process(&mut child, stdout_reader, stderr_reader);
-                return TmuxCommandOutcome {
-                    success: false,
-                    status: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    error: Some(format!("failed to wait for command: {error}")),
-                };
-            }
-        }
+    let outcome = crate::tmux_process::run(argv, timeout);
+    TmuxCommandOutcome {
+        success: outcome.error.is_none() && outcome.status.is_some_and(|status| status.success()),
+        status: outcome.status.map(|status| status.to_string()),
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
+        error: outcome.error,
     }
 }
 

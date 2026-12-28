@@ -13,6 +13,7 @@ mod dashboard;
 mod diagnostics;
 mod events;
 mod git;
+mod gtk_util;
 pub mod history;
 mod history_view;
 mod host;
@@ -32,6 +33,7 @@ mod probe;
 mod project_config;
 mod projects;
 pub mod pty_broker;
+mod remote_stream_client;
 mod review;
 mod runtime;
 pub mod runtime_identity;
@@ -47,6 +49,7 @@ mod task_panel;
 mod templates;
 mod terminal;
 mod tmux;
+mod tmux_process;
 mod tracking;
 mod update_watch;
 mod views;
@@ -307,6 +310,8 @@ pub fn seed_headless_terminal_tab(
     });
     workspace.active_tab = tab_id;
     state.active_workspace = workspace_id;
+    state.register_task_tab_epoch(tab_id);
+    state.invalidate_task_viewer_epoch();
     Some((tab_id, pane_id))
 }
 
@@ -368,6 +373,8 @@ pub fn seed_pending_restore_tab(
     });
     workspace.active_tab = tab_id;
     state.active_workspace = workspace_id;
+    state.register_task_tab_epoch(tab_id);
+    state.invalidate_task_viewer_epoch();
     state.pending_tab_restores.insert(
         tab_id,
         session::PendingTabRestore {
@@ -393,6 +400,38 @@ pub(crate) fn apply_git_info_to_workspace(workspace: &mut Workspace, git_info: &
     workspace.branch_name = git_info.branch.clone();
     workspace.is_worktree = git_info.is_linked_worktree();
     workspace.working_tree_path = git_info.working_tree_path().map(str::to_string);
+    workspace.missing_repo_path = None;
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum RestoredWorkspaceGitState {
+    Found(git::GitInfo),
+    MissingDirectory(String),
+}
+
+pub(crate) fn probe_restored_workspace_git(discovery_path: &str) -> RestoredWorkspaceGitState {
+    if matches!(
+        std::fs::metadata(discovery_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return RestoredWorkspaceGitState::MissingDirectory(discovery_path.to_string());
+    }
+    RestoredWorkspaceGitState::Found(git::discover(discovery_path))
+}
+
+pub(crate) fn apply_restored_git_state_to_workspace(
+    workspace: &mut Workspace,
+    state: &RestoredWorkspaceGitState,
+) {
+    match state {
+        RestoredWorkspaceGitState::Found(git_info) => {
+            apply_git_info_to_workspace(workspace, git_info);
+        }
+        RestoredWorkspaceGitState::MissingDirectory(path) => {
+            apply_git_info_to_workspace(workspace, &git::GitInfo::default());
+            workspace.missing_repo_path = Some(path.clone());
+        }
+    }
 }
 
 pub(crate) fn workspace_name_from_git_info(git_info: &git::GitInfo) -> Option<String> {
@@ -502,9 +541,7 @@ impl RestoreLegendUi {
     }
 
     fn populate(&self, legend: &session::RestoredTabLegend) {
-        while let Some(child) = self.items_box.first_child() {
-            self.items_box.remove(&child);
-        }
+        crate::gtk_util::remove_all_children(&self.items_box);
 
         for item in &legend.items {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -619,9 +656,7 @@ fn populate_chord_overlay(
     tab_list: &gtk::Box,
     term_stack: &gtk::Stack,
 ) {
-    while let Some(child) = overlay.first_child() {
-        overlay.remove(&child);
-    }
+    crate::gtk_util::remove_all_children(overlay);
 
     if entries.is_empty() {
         let empty = gtk::Label::new(Some(empty_text));
@@ -850,9 +885,8 @@ fn validate_agent_launcher_identity(
     agent: &std::path::Path,
     app: &runtime_identity::BuildIdentity,
 ) -> Result<(), &'static str> {
-    let mut identity_command = std::process::Command::new(agent);
+    let mut identity_command = crate::child_process::command(agent);
     identity_command.arg("--build-info");
-    child_env::prepare_child_command(&mut identity_command, &[]);
     let output = match identity_command.output() {
         Ok(output) if output.status.success() => output.stdout,
         _ => return Err("the channel-matched agent launcher identity is unreadable"),
@@ -985,9 +1019,8 @@ pub fn run_saved_agent_resume_cli(args: &[String]) -> Option<i32> {
         Ok(selector) => selector,
         Err(_) => return fail("exact provider session identity could not be encoded"),
     };
-    let mut command = std::process::Command::new(agent);
+    let mut command = crate::child_process::command(agent);
     command.args(["--resume", &selector]);
-    child_env::prepare_child_command(&mut command, &[]);
     let error = command.exec();
     eprintln!("taarof: Resume agent conversation failed: {error}");
     Some(2)
@@ -1323,27 +1356,29 @@ fn install_live_config_watcher(ui: LiveConfigUiHandles) -> Option<LiveConfigWatc
 // Splitting them up makes the structure of `build_ui` scannable and lets
 // each concern be tested or extended in isolation.
 
-/// Add a bindable window handler while recording the *actual* GTK action name.
-///
-/// The ledger is checked after all installers run. Keeping `add_action` behind
-/// this helper means deleting, duplicating, or renaming a handler cannot leave
-/// a successfully-started window with a silently dead keybinding.
-fn add_bindable_window_action(
-    window: &adw::ApplicationWindow,
+/// Create, configure, record and install a handler using its typed window name.
+/// Configuration runs before registration, preserving installer callback order.
+fn register_bindable_window_action(
+    window: &impl IsA<gio::ActionMap>,
     ledger: &mut keybindings::WindowActionLedger,
     action: keybindings::Action,
-    handler: &gio::SimpleAction,
+    configure: impl FnOnce(&gio::SimpleAction),
 ) {
-    let name = handler.name();
-    ledger.register(action, name.as_str());
-    window.add_action(handler);
+    let name = action
+        .gaction_name()
+        .strip_prefix("win.")
+        .expect("only window actions can be installed as bindable handlers");
+    let handler = gio::SimpleAction::new(name, None);
+    configure(&handler);
+    ledger.register(action);
+    window.add_action(&handler);
 }
 
 /// Check the actual GTK window action map as well as the typed registration
 /// ledger. This is the reverse half of the contract: a newly added window
 /// handler cannot bypass the keybinding vocabulary.
 fn validate_window_action_contract(
-    window: &adw::ApplicationWindow,
+    window: &impl IsA<gio::ActionGroup>,
     ledger: &keybindings::WindowActionLedger,
 ) {
     ledger
@@ -1375,6 +1410,11 @@ fn toggled_dock_visibility(current: bool) -> bool {
     !current
 }
 
+// Parameterized notification target belongs to app.*, outside bindable win.* actions.
+fn focus_pane_notification_action() -> gio::SimpleAction {
+    gio::SimpleAction::new("focus-pane", Some(glib::VariantTy::STRING))
+}
+
 #[allow(clippy::too_many_arguments)] // UI handles stay explicit at this installer boundary.
 fn install_dock_action(
     window: &adw::ApplicationWindow,
@@ -1386,45 +1426,45 @@ fn install_dock_action(
     content: &gtk::Paned,
     main_content: &gtk::Box,
 ) {
-    let action = gio::SimpleAction::new("toggle-dock", None);
-    let task_dock = task_dock.clone();
-    let state_for_dock = state.clone();
-    action.connect_activate(move |_, _| {
-        task_dock.set_visible(toggled_dock_visibility(task_dock.is_visible()));
-        if let Some(terminal) = get_active_terminal(&state_for_dock) {
-            terminal.grab_focus();
-        }
-    });
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::ToggleDock,
-        &action,
+        |action| {
+            let task_dock = task_dock.clone();
+            let state_for_dock = state.clone();
+            action.connect_activate(move |_, _| {
+                task_dock.set_visible(toggled_dock_visibility(task_dock.is_visible()));
+                if let Some(terminal) = get_active_terminal(&state_for_dock) {
+                    terminal.grab_focus();
+                }
+            });
+        },
     );
 
-    let action = gio::SimpleAction::new("toggle-sidebar-compact", None);
-    let sidebar_box = sidebar_box.clone();
-    let tab_list = tab_list.clone();
-    let content = content.clone();
-    let main_content = main_content.clone();
-    let state = state.clone();
-    action.connect_activate(move |_, _| {
-        let compact = !sidebar_box.has_css_class("compact");
-        sidebar::apply_compact_mode(&sidebar_box, compact);
-        configure_sidebar_layout(&content, &sidebar_box, &main_content);
-        if !compact {
-            sidebar::refresh_all_tab_rows(&tab_list, &state);
-            sidebar::refresh_all_workspace_header_meta(&tab_list, &state);
-        }
-        if let Some(terminal) = get_active_terminal(&state) {
-            terminal.grab_focus();
-        }
-    });
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::ToggleSidebarCompact,
-        &action,
+        |action| {
+            let sidebar_box = sidebar_box.clone();
+            let tab_list = tab_list.clone();
+            let content = content.clone();
+            let main_content = main_content.clone();
+            let state = state.clone();
+            action.connect_activate(move |_, _| {
+                let compact = !sidebar_box.has_css_class("compact");
+                sidebar::apply_compact_mode(&sidebar_box, compact);
+                configure_sidebar_layout(&content, &sidebar_box, &main_content);
+                if !compact {
+                    sidebar::refresh_all_tab_rows(&tab_list, &state);
+                    sidebar::refresh_all_workspace_header_meta(&tab_list, &state);
+                }
+                if let Some(terminal) = get_active_terminal(&state) {
+                    terminal.grab_focus();
+                }
+            });
+        },
     );
 }
 
@@ -1436,98 +1476,90 @@ fn install_new_tab_actions(
     tab_list: &gtk::Box,
 ) {
     // Ctrl+T = new tab
-    let action_new_tab = gio::SimpleAction::new("new-tab", None);
-    {
-        let state = state.clone();
-        let term_stack = term_stack.clone();
-        let tab_list = tab_list.clone();
-        let window_for_newtab = window.clone();
-        action_new_tab.connect_activate(move |_, _| {
-            let ws_id = {
-                let st = state.borrow();
-                st.active_ws().map(|ws| ws.id)
-            };
-            if let Some(ws_id) = ws_id {
-                sidebar::open_new_tab_in_workspace(
-                    &tab_list,
-                    &state,
-                    &term_stack,
-                    ws_id,
-                    &window_for_newtab,
-                );
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::NewTab,
-        &action_new_tab,
+        |action_new_tab| {
+            let state = state.clone();
+            let term_stack = term_stack.clone();
+            let tab_list = tab_list.clone();
+            let window_for_newtab = window.clone();
+            action_new_tab.connect_activate(move |_, _| {
+                let ws_id = {
+                    let st = state.borrow();
+                    st.active_ws().map(|ws| ws.id)
+                };
+                if let Some(ws_id) = ws_id {
+                    sidebar::open_new_tab_in_workspace(
+                        &tab_list,
+                        &state,
+                        &term_stack,
+                        ws_id,
+                        &window_for_newtab,
+                    );
+                }
+            });
+        },
     );
 
     // Ctrl+Shift+T = new tmux tab
-    let action_new_tmux_tab = gio::SimpleAction::new("new-tmux-tab", None);
-    {
-        let state = state.clone();
-        let term_stack = term_stack.clone();
-        let tab_list = tab_list.clone();
-        let window_for_tmux_tab = window.clone();
-        action_new_tmux_tab.connect_activate(move |_, _| {
-            if let Some(message) = terminal::explicit_tmux_tab_ui_state()
-                .unavailable_message
-                .as_deref()
-            {
-                show_error_toast(message);
-                return;
-            }
-            sidebar::show_create_tmux_tab_dialog(
-                &state,
-                &term_stack,
-                &tab_list,
-                &window_for_tmux_tab,
-            );
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::NewTmuxTab,
-        &action_new_tmux_tab,
+        |action_new_tmux_tab| {
+            let state = state.clone();
+            let term_stack = term_stack.clone();
+            let tab_list = tab_list.clone();
+            let window_for_tmux_tab = window.clone();
+            action_new_tmux_tab.connect_activate(move |_, _| {
+                if let Some(message) = terminal::explicit_tmux_tab_ui_state()
+                    .unavailable_message
+                    .as_deref()
+                {
+                    show_error_toast(message);
+                    return;
+                }
+                sidebar::show_create_tmux_tab_dialog(
+                    &state,
+                    &term_stack,
+                    &tab_list,
+                    &window_for_tmux_tab,
+                );
+            });
+        },
     );
 
     // Ctrl+PageUp = previous tab
-    let action_previous_tab = gio::SimpleAction::new("previous-tab", None);
-    {
-        let state = state.clone();
-        let term_stack = term_stack.clone();
-        let tab_list = tab_list.clone();
-        action_previous_tab.connect_activate(move |_, _| {
-            if sidebar::activate_previous_tab(&tab_list, &state, &term_stack) {
-                if let Some(terminal) = get_active_terminal(&state) {
-                    terminal.grab_focus();
-                }
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::PreviousTab,
-        &action_previous_tab,
+        |action_previous_tab| {
+            let state = state.clone();
+            let term_stack = term_stack.clone();
+            let tab_list = tab_list.clone();
+            action_previous_tab.connect_activate(move |_, _| {
+                if sidebar::activate_previous_tab(&tab_list, &state, &term_stack) {
+                    if let Some(terminal) = get_active_terminal(&state) {
+                        terminal.grab_focus();
+                    }
+                }
+            });
+        },
     );
 
-    let action_register_project = gio::SimpleAction::new("register-project", None);
-    {
-        let state = state.clone();
-        action_register_project.connect_activate(move |_, _| {
-            register_focused_project(&state);
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::RegisterProject,
-        &action_register_project,
+        |action_register_project| {
+            let state = state.clone();
+            action_register_project.connect_activate(move |_, _| {
+                register_focused_project(&state);
+            });
+        },
     );
 }
 
@@ -1642,94 +1674,86 @@ fn install_search_palette_actions(
     history_view: &history_view::ui::HistoryView,
 ) {
     // F002: Ctrl+Shift+F = toggle search overlay
-    let action_search = gio::SimpleAction::new("search-toggle", None);
-    {
-        let search_bar = search_bar.clone();
-        let search_entry = search_entry.clone();
-        let state_for_search = state.clone();
-        action_search.connect_activate(move |_, _| {
-            if search_bar.is_visible() {
-                // If already visible, search next
-                if let Some(terminal) = get_active_terminal(&state_for_search) {
-                    terminal.search_find_next();
-                }
-            } else {
-                search_bar.set_visible(true);
-                search_entry.grab_focus();
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::SearchToggle,
-        &action_search,
+        |action_search| {
+            {
+                let search_bar = search_bar.clone();
+                let search_entry = search_entry.clone();
+                let state_for_search = state.clone();
+                action_search.connect_activate(move |_, _| {
+                    if search_bar.is_visible() {
+                        // If already visible, search next
+                        if let Some(terminal) = get_active_terminal(&state_for_search) {
+                            terminal.search_find_next();
+                        }
+                    } else {
+                        search_bar.set_visible(true);
+                        search_entry.grab_focus();
+                    }
+                });
+            }
+        },
     );
 
-    let action_copy_recent_output = gio::SimpleAction::new("copy-recent-output", None);
-    {
-        let state = state.clone();
-        action_copy_recent_output.connect_activate(move |_, _| {
-            if let Err(err) = terminal::copy_recent_output_from_active_terminal(&state) {
-                show_error_toast(&err);
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::CopyRecentOutput,
-        &action_copy_recent_output,
+        |action_copy_recent_output| {
+            let state = state.clone();
+            action_copy_recent_output.connect_activate(move |_, _| {
+                if let Err(err) = terminal::copy_recent_output_from_active_terminal(&state) {
+                    show_error_toast(&err);
+                }
+            });
+        },
     );
 
     // Copy the focused pane's last agent message as pristine markdown; fall back
     // to recent-output capture (with an explanatory toast) when the pane has no
     // resolvable transcript (EXAMPLE-91).
-    let action_copy_last_message = gio::SimpleAction::new("copy-last-message", None);
-    {
-        let state = state.clone();
-        action_copy_last_message.connect_activate(move |_, _| {
-            match terminal::copy_last_message_from_active_pane(&state) {
-                Ok(()) => show_toast("Copied last agent message"),
-                Err(err) => show_error_toast(&err),
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::CopyLastMessage,
-        &action_copy_last_message,
+        |action_copy_last_message| {
+            let state = state.clone();
+            action_copy_last_message.connect_activate(move |_, _| {
+                match terminal::copy_last_message_from_active_pane(&state) {
+                    Ok(()) => show_toast("Copied last agent message"),
+                    Err(err) => show_error_toast(&err),
+                }
+            });
+        },
     );
 
     // Jump-to-prompt scroll actions. Terminal-scoped bindings forward here via
     // window.activate_action, so both must exist as window actions.
-    let action_jump_previous_prompt = gio::SimpleAction::new("jump-previous-prompt", None);
-    {
-        let state = state.clone();
-        action_jump_previous_prompt.connect_activate(move |_, _| {
-            terminal::jump_active_pane_to_prompt(&state, terminal::PromptJump::Previous);
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::JumpPreviousPrompt,
-        &action_jump_previous_prompt,
+        |action_jump_previous_prompt| {
+            let state = state.clone();
+            action_jump_previous_prompt.connect_activate(move |_, _| {
+                terminal::jump_active_pane_to_prompt(&state, terminal::PromptJump::Previous);
+            });
+        },
     );
 
-    let action_jump_next_prompt = gio::SimpleAction::new("jump-next-prompt", None);
-    {
-        let state = state.clone();
-        action_jump_next_prompt.connect_activate(move |_, _| {
-            terminal::jump_active_pane_to_prompt(&state, terminal::PromptJump::Next);
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::JumpNextPrompt,
-        &action_jump_next_prompt,
+        |action_jump_next_prompt| {
+            let state = state.clone();
+            action_jump_next_prompt.connect_activate(move |_, _| {
+                terminal::jump_active_pane_to_prompt(&state, terminal::PromptJump::Next);
+            });
+        },
     );
 
     // Search entry: update regex on text change
@@ -1790,34 +1814,38 @@ fn install_search_palette_actions(
     }
 
     // F004: Ctrl+Alt+J = jump to first attention tab
-    let action_jump_attention = gio::SimpleAction::new("jump-attention", None);
-    {
-        let state = state.clone();
-        let tab_list = tab_list.clone();
-        let term_stack = term_stack.clone();
-        action_jump_attention.connect_activate(move |_, _| {
-            let attention_target = {
-                let st = state.borrow();
-                views::first_attention_target(&st)
-            };
-            if let Some((tab_id, pane_id)) = attention_target {
-                if !views::focus_attention_target(&state, &tab_list, &term_stack, tab_id, pane_id) {
-                    show_error_toast("Attention target is no longer available");
-                }
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::JumpAttention,
-        &action_jump_attention,
+        |action_jump_attention| {
+            let state = state.clone();
+            let tab_list = tab_list.clone();
+            let term_stack = term_stack.clone();
+            action_jump_attention.connect_activate(move |_, _| {
+                let attention_target = {
+                    let st = state.borrow();
+                    views::first_attention_target(&st)
+                };
+                if let Some((tab_id, pane_id)) = attention_target {
+                    if !views::focus_attention_target(
+                        &state,
+                        &tab_list,
+                        &term_stack,
+                        tab_id,
+                        pane_id,
+                    ) {
+                        show_error_toast("Attention target is no longer available");
+                    }
+                }
+            });
+        },
     );
 
     // Notification activation target: focus a specific (tab, pane). Registered
     // on the application (not the window) because desktop notifications
     // activate `app.`-scoped actions. Parameter is a `"<tab>:<pane>"` string.
-    let action_focus_pane = gio::SimpleAction::new("focus-pane", Some(glib::VariantTy::STRING));
+    let action_focus_pane = focus_pane_notification_action();
     {
         let state = state.clone();
         let tab_list = tab_list.clone();
@@ -1840,14 +1868,15 @@ fn install_search_palette_actions(
                 // consumed attention state so it can notify again later.
                 let terminal = {
                     let mut st = state.borrow_mut();
-                    st.find_tab_mut(tab_id).and_then(|tab| {
-                        if tab.panes.leaf(pane_id).is_some() {
-                            tab.focused_pane_id = pane_id;
-                        }
+                    let terminal = st.find_tab_mut(tab_id).and_then(|tab| {
                         tab.needs_attention = false;
                         tab.clear_pane_notification(pane_id);
                         tab.panes.leaf(pane_id).map(|leaf| leaf.terminal.clone())
-                    })
+                    });
+                    if terminal.is_some() {
+                        st.set_focused_pane(tab_id, pane_id);
+                    }
+                    terminal
                 };
                 if let Some(terminal) = terminal {
                     terminal.grab_focus();
@@ -1861,267 +1890,249 @@ fn install_search_palette_actions(
     }
 
     // F007: Ctrl+Shift+P = command palette
-    let action_palette = gio::SimpleAction::new("command-palette", None);
-    {
-        let cmd_palette = cmd_palette.clone();
-        let state = state.clone();
-        let tab_list = tab_list.clone();
-        let term_stack = term_stack.clone();
-        let window_for_palette = window.clone();
-        action_palette.connect_activate(move |_, _| {
-            if cmd_palette.container.is_visible() {
-                cmd_palette.container.set_visible(false);
-            } else {
-                palette::show_palette(
+    register_bindable_window_action(
+        window,
+        action_ledger,
+        keybindings::Action::CommandPalette,
+        |action_palette| {
+            let cmd_palette = cmd_palette.clone();
+            let state = state.clone();
+            let tab_list = tab_list.clone();
+            let term_stack = term_stack.clone();
+            let window_for_palette = window.clone();
+            action_palette.connect_activate(move |_, _| {
+                if cmd_palette.container.is_visible() {
+                    cmd_palette.container.set_visible(false);
+                } else {
+                    palette::show_palette(
+                        &cmd_palette,
+                        &state,
+                        &tab_list,
+                        &term_stack,
+                        &window_for_palette,
+                    );
+                }
+            });
+        },
+    );
+
+    register_bindable_window_action(
+        window,
+        action_ledger,
+        keybindings::Action::ShortcutHelp,
+        |action_help| {
+            let cmd_palette = cmd_palette.clone();
+            let state = state.clone();
+            let tab_list = tab_list.clone();
+            let term_stack = term_stack.clone();
+            let window = window.clone();
+            action_help.connect_activate(move |_, _| {
+                palette::show_keybinding_help(
                     &cmd_palette,
                     &state,
                     &tab_list,
                     &term_stack,
-                    &window_for_palette,
+                    &window,
                 );
-            }
-        });
-    }
-    add_bindable_window_action(
-        window,
-        action_ledger,
-        keybindings::Action::CommandPalette,
-        &action_palette,
-    );
-
-    let action_help = gio::SimpleAction::new("shortcut-help", None);
-    {
-        let cmd_palette = cmd_palette.clone();
-        let state = state.clone();
-        let tab_list = tab_list.clone();
-        let term_stack = term_stack.clone();
-        let window = window.clone();
-        action_help.connect_activate(move |_, _| {
-            palette::show_keybinding_help(&cmd_palette, &state, &tab_list, &term_stack, &window);
-        });
-    }
-    add_bindable_window_action(
-        window,
-        action_ledger,
-        keybindings::Action::ShortcutHelp,
-        &action_help,
+            });
+        },
     );
 
     // Send to pane: open the target picker seeded from the current
     // selection/clipboard (or the active pane's recent output).
-    let action_send_to_pane = gio::SimpleAction::new("send-to-pane", None);
-    {
-        let cmd_palette = cmd_palette.clone();
-        let state = state.clone();
-        let tab_list = tab_list.clone();
-        let term_stack = term_stack.clone();
-        let window_for_send = window.clone();
-        action_send_to_pane.connect_activate(move |_, _| {
-            palette::open_send_to_pane_picker(
-                &cmd_palette,
-                &state,
-                &tab_list,
-                &term_stack,
-                &window_for_send,
-                false,
-            );
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::SendToPane,
-        &action_send_to_pane,
+        |action_send_to_pane| {
+            let cmd_palette = cmd_palette.clone();
+            let state = state.clone();
+            let tab_list = tab_list.clone();
+            let term_stack = term_stack.clone();
+            let window_for_send = window.clone();
+            action_send_to_pane.connect_activate(move |_, _| {
+                palette::open_send_to_pane_picker(
+                    &cmd_palette,
+                    &state,
+                    &tab_list,
+                    &term_stack,
+                    &window_for_send,
+                    false,
+                );
+            });
+        },
     );
 
-    let action_send_last_output_to_pane = gio::SimpleAction::new("send-last-output-to-pane", None);
-    {
-        let cmd_palette = cmd_palette.clone();
-        let state = state.clone();
-        let tab_list = tab_list.clone();
-        let term_stack = term_stack.clone();
-        let window_for_send = window.clone();
-        action_send_last_output_to_pane.connect_activate(move |_, _| {
-            palette::open_send_to_pane_picker(
-                &cmd_palette,
-                &state,
-                &tab_list,
-                &term_stack,
-                &window_for_send,
-                true,
-            );
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::SendLastOutputToPane,
-        &action_send_last_output_to_pane,
+        |action_send_last_output_to_pane| {
+            let cmd_palette = cmd_palette.clone();
+            let state = state.clone();
+            let tab_list = tab_list.clone();
+            let term_stack = term_stack.clone();
+            let window_for_send = window.clone();
+            action_send_last_output_to_pane.connect_activate(move |_, _| {
+                palette::open_send_to_pane_picker(
+                    &cmd_palette,
+                    &state,
+                    &tab_list,
+                    &term_stack,
+                    &window_for_send,
+                    true,
+                );
+            });
+        },
     );
 
     // Relay last message: open the send-to-pane picker preloaded with the active
     // pane's last agent message (falling back to recent output) for two-keystroke
     // agent-to-agent handoff (EXAMPLE-91).
-    let action_relay_last_message = gio::SimpleAction::new("relay-last-message", None);
-    {
-        let cmd_palette = cmd_palette.clone();
-        let state = state.clone();
-        let tab_list = tab_list.clone();
-        let term_stack = term_stack.clone();
-        let window_for_relay = window.clone();
-        action_relay_last_message.connect_activate(move |_, _| {
-            palette::open_relay_last_message_picker(
-                &cmd_palette,
-                &state,
-                &tab_list,
-                &term_stack,
-                &window_for_relay,
-            );
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::RelayLastMessage,
-        &action_relay_last_message,
+        |action_relay_last_message| {
+            let cmd_palette = cmd_palette.clone();
+            let state = state.clone();
+            let tab_list = tab_list.clone();
+            let term_stack = term_stack.clone();
+            let window_for_relay = window.clone();
+            action_relay_last_message.connect_activate(move |_, _| {
+                palette::open_relay_last_message_picker(
+                    &cmd_palette,
+                    &state,
+                    &tab_list,
+                    &term_stack,
+                    &window_for_relay,
+                );
+            });
+        },
     );
 
     // Clipboard history: open the keyboard-first picker over the in-memory
     // clipboard "kill-ring" of taarof-initiated copies (EXAMPLE-88).
-    let action_clipboard_history = gio::SimpleAction::new("clipboard-history", None);
-    {
-        let cmd_palette = cmd_palette.clone();
-        let state = state.clone();
-        let tab_list = tab_list.clone();
-        let term_stack = term_stack.clone();
-        let window_for_clipboard = window.clone();
-        action_clipboard_history.connect_activate(move |_, _| {
-            palette::open_clipboard_history_picker(
-                &cmd_palette,
-                &state,
-                &tab_list,
-                &term_stack,
-                &window_for_clipboard,
-            );
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::ClipboardHistory,
-        &action_clipboard_history,
+        |action_clipboard_history| {
+            let cmd_palette = cmd_palette.clone();
+            let state = state.clone();
+            let tab_list = tab_list.clone();
+            let term_stack = term_stack.clone();
+            let window_for_clipboard = window.clone();
+            action_clipboard_history.connect_activate(move |_, _| {
+                palette::open_clipboard_history_picker(
+                    &cmd_palette,
+                    &state,
+                    &tab_list,
+                    &term_stack,
+                    &window_for_clipboard,
+                );
+            });
+        },
     );
 
     // Recent files: open the keyboard-first picker over the files the focused
     // tab's agents created/edited, resolved against each pane's cwd (EXAMPLE-92).
-    let action_recent_files = gio::SimpleAction::new("recent-files", None);
-    {
-        let cmd_palette = cmd_palette.clone();
-        let state = state.clone();
-        let tab_list = tab_list.clone();
-        let term_stack = term_stack.clone();
-        let window_for_recent_files = window.clone();
-        action_recent_files.connect_activate(move |_, _| {
-            palette::open_recent_files_picker(
-                &cmd_palette,
-                &state,
-                &tab_list,
-                &term_stack,
-                &window_for_recent_files,
-            );
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::RecentFiles,
-        &action_recent_files,
+        |action_recent_files| {
+            let cmd_palette = cmd_palette.clone();
+            let state = state.clone();
+            let tab_list = tab_list.clone();
+            let term_stack = term_stack.clone();
+            let window_for_recent_files = window.clone();
+            action_recent_files.connect_activate(move |_, _| {
+                palette::open_recent_files_picker(
+                    &cmd_palette,
+                    &state,
+                    &tab_list,
+                    &term_stack,
+                    &window_for_recent_files,
+                );
+            });
+        },
     );
 
     // Peek file: open the file referenced by the current selection in the
     // in-app overlay (EXAMPLE-93).
-    let action_peek_file = gio::SimpleAction::new("peek-file", None);
-    {
-        let state = state.clone();
-        action_peek_file.connect_activate(move |_, _| {
-            crate::terminal::peek_active_selection(&state);
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::PeekFile,
-        &action_peek_file,
+        |action_peek_file| {
+            let state = state.clone();
+            action_peek_file.connect_activate(move |_, _| {
+                crate::terminal::peek_active_selection(&state);
+            });
+        },
     );
 
-    let action_workspace_inspector = gio::SimpleAction::new("workspace-inspector", None);
-    {
-        let workspace_inspector = workspace_inspector.clone();
-        let state = state.clone();
-        let tab_list = tab_list.clone();
-        let window_for_inspector = window.clone();
-        action_workspace_inspector.connect_activate(move |_, _| {
-            if workspace_inspector.container.is_visible() {
-                workspace_inspector.hide(&state);
-            } else {
-                workspace_inspector.show(&state, &tab_list, &window_for_inspector);
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::WorkspaceInspector,
-        &action_workspace_inspector,
+        |action_workspace_inspector| {
+            let workspace_inspector = workspace_inspector.clone();
+            let state = state.clone();
+            let tab_list = tab_list.clone();
+            let window_for_inspector = window.clone();
+            action_workspace_inspector.connect_activate(move |_, _| {
+                if workspace_inspector.container.is_visible() {
+                    workspace_inspector.hide(&state);
+                } else {
+                    workspace_inspector.show(&state, &tab_list, &window_for_inspector);
+                }
+            });
+        },
     );
 
-    let action_history_view = gio::SimpleAction::new("history-view", None);
-    {
-        let history_view = history_view.clone();
-        action_history_view.connect_activate(move |_, _| {
-            if history_view.container.is_visible() {
-                history_view.hide();
-            } else {
-                history_view.show();
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::HistoryView,
-        &action_history_view,
+        |action_history_view| {
+            let history_view = history_view.clone();
+            action_history_view.connect_activate(move |_, _| {
+                if history_view.container.is_visible() {
+                    history_view.hide();
+                } else {
+                    history_view.show();
+                }
+            });
+        },
     );
 
-    let action_paste_active_input = gio::SimpleAction::new("paste-active-input", None);
-    {
-        let state = state.clone();
-        action_paste_active_input.connect_activate(move |_, _| {
-            terminal::paste_clipboard_to_active_scope(&state);
-            if let Some(terminal) = get_active_terminal(&state) {
-                terminal.grab_focus();
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::Paste,
-        &action_paste_active_input,
+        |action_paste_active_input| {
+            let state = state.clone();
+            action_paste_active_input.connect_activate(move |_, _| {
+                terminal::paste_clipboard_to_active_scope(&state);
+                if let Some(terminal) = get_active_terminal(&state) {
+                    terminal.grab_focus();
+                }
+            });
+        },
     );
 
-    let action_toggle_selection_mode = gio::SimpleAction::new("toggle-selection-mode", None);
-    {
-        let state = state.clone();
-        action_toggle_selection_mode.connect_activate(move |_, _| {
-            let _ = terminal::toggle_active_terminal_input_mode(&state);
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::ToggleSelectionMode,
-        &action_toggle_selection_mode,
+        |action_toggle_selection_mode| {
+            let state = state.clone();
+            action_toggle_selection_mode.connect_activate(move |_, _| {
+                let _ = terminal::toggle_active_terminal_input_mode(&state);
+            });
+        },
     );
 }
 
@@ -2133,88 +2144,80 @@ fn install_broadcast_actions(
     broadcast_label: &gtk::Label,
 ) {
     // Ctrl+Alt+B = toggle broadcast input shortcut scope
-    let action_toggle_broadcast = gio::SimpleAction::new("toggle-broadcast-input", None);
-    {
-        let state = state.clone();
-        let indicator = broadcast_indicator.clone();
-        let label = broadcast_label.clone();
-        action_toggle_broadcast.connect_activate(move |_, _| {
-            state.borrow_mut().toggle_broadcast_shortcut_scope();
-            refresh_broadcast_indicator(&indicator, &label, &state);
-            if let Some(terminal) = get_active_terminal(&state) {
-                terminal.grab_focus();
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::ToggleBroadcastInput,
-        &action_toggle_broadcast,
+        |action_toggle_broadcast| {
+            let state = state.clone();
+            let indicator = broadcast_indicator.clone();
+            let label = broadcast_label.clone();
+            action_toggle_broadcast.connect_activate(move |_, _| {
+                state.borrow_mut().toggle_broadcast_shortcut_scope();
+                refresh_broadcast_indicator(&indicator, &label, &state);
+                if let Some(terminal) = get_active_terminal(&state) {
+                    terminal.grab_focus();
+                }
+            });
+        },
     );
 
-    let action_broadcast_tab = gio::SimpleAction::new("broadcast-tab", None);
-    {
-        let state = state.clone();
-        let indicator = broadcast_indicator.clone();
-        let label = broadcast_label.clone();
-        action_broadcast_tab.connect_activate(move |_, _| {
-            state
-                .borrow_mut()
-                .set_broadcast_scope(Some(BroadcastScope::Tab));
-            refresh_broadcast_indicator(&indicator, &label, &state);
-            if let Some(terminal) = get_active_terminal(&state) {
-                terminal.grab_focus();
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::BroadcastTab,
-        &action_broadcast_tab,
+        |action_broadcast_tab| {
+            let state = state.clone();
+            let indicator = broadcast_indicator.clone();
+            let label = broadcast_label.clone();
+            action_broadcast_tab.connect_activate(move |_, _| {
+                state
+                    .borrow_mut()
+                    .set_broadcast_scope(Some(BroadcastScope::Tab));
+                refresh_broadcast_indicator(&indicator, &label, &state);
+                if let Some(terminal) = get_active_terminal(&state) {
+                    terminal.grab_focus();
+                }
+            });
+        },
     );
 
-    let action_broadcast_workspace = gio::SimpleAction::new("broadcast-workspace", None);
-    {
-        let state = state.clone();
-        let indicator = broadcast_indicator.clone();
-        let label = broadcast_label.clone();
-        action_broadcast_workspace.connect_activate(move |_, _| {
-            state
-                .borrow_mut()
-                .set_broadcast_scope(Some(BroadcastScope::Workspace));
-            refresh_broadcast_indicator(&indicator, &label, &state);
-            if let Some(terminal) = get_active_terminal(&state) {
-                terminal.grab_focus();
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::BroadcastWorkspace,
-        &action_broadcast_workspace,
+        |action_broadcast_workspace| {
+            let state = state.clone();
+            let indicator = broadcast_indicator.clone();
+            let label = broadcast_label.clone();
+            action_broadcast_workspace.connect_activate(move |_, _| {
+                state
+                    .borrow_mut()
+                    .set_broadcast_scope(Some(BroadcastScope::Workspace));
+                refresh_broadcast_indicator(&indicator, &label, &state);
+                if let Some(terminal) = get_active_terminal(&state) {
+                    terminal.grab_focus();
+                }
+            });
+        },
     );
 
-    let action_broadcast_off = gio::SimpleAction::new("broadcast-off", None);
-    {
-        let state = state.clone();
-        let indicator = broadcast_indicator.clone();
-        let label = broadcast_label.clone();
-        action_broadcast_off.connect_activate(move |_, _| {
-            state.borrow_mut().set_broadcast_scope(None);
-            refresh_broadcast_indicator(&indicator, &label, &state);
-            if let Some(terminal) = get_active_terminal(&state) {
-                terminal.grab_focus();
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::BroadcastOff,
-        &action_broadcast_off,
+        |action_broadcast_off| {
+            let state = state.clone();
+            let indicator = broadcast_indicator.clone();
+            let label = broadcast_label.clone();
+            action_broadcast_off.connect_activate(move |_, _| {
+                state.borrow_mut().set_broadcast_scope(None);
+                refresh_broadcast_indicator(&indicator, &label, &state);
+                if let Some(terminal) = get_active_terminal(&state) {
+                    terminal.grab_focus();
+                }
+            });
+        },
     );
 }
 
@@ -2225,25 +2228,23 @@ fn install_discovery_and_task_actions(
     tab_list: &gtk::Box,
 ) {
     // Ctrl+Shift+D = per-tab discovery
-    let action_discover = gio::SimpleAction::new("discover-tab", None);
-    {
-        let state = state.clone();
-        let tab_list = tab_list.clone();
-        action_discover.connect_activate(move |_, _| {
-            let tab_id = {
-                let st = state.borrow();
-                st.active_tab().map(|t| t.id)
-            };
-            if let Some(tab_id) = tab_id {
-                task_panel::discover_tasks_explicitly(&state, &tab_list, tab_id);
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::DiscoverTab,
-        &action_discover,
+        |action_discover| {
+            let state = state.clone();
+            let tab_list = tab_list.clone();
+            action_discover.connect_activate(move |_, _| {
+                let tab_id = {
+                    let st = state.borrow();
+                    st.active_tab().map(|t| t.id)
+                };
+                if let Some(tab_id) = tab_id {
+                    task_panel::discover_tasks_explicitly(&state, &tab_list, tab_id);
+                }
+            });
+        },
     );
 }
 
@@ -2259,75 +2260,71 @@ fn install_chord_overlay_actions(
     chord_timeout: Duration,
 ) {
     // F026: generic leader-mode activation
-    let action_leader_mode = gio::SimpleAction::new("leader-mode", None);
-    {
-        let state = state.clone();
-        let chord_overlay = chord_overlay.clone();
-        let window_for_leader = window.clone();
-        let tab_list = tab_list.clone();
-        let term_stack = term_stack.clone();
-        let leader_map = keybindings.leader_map.clone();
-        action_leader_mode.connect_activate(move |_, _| {
-            if leader_map.is_empty() {
-                show_error_toast("Leader mode is not configured");
-                return;
-            }
-            let entries = leader_overlay_entries(&leader_map);
-            show_chord_overlay(
-                &chord_overlay,
-                &state,
-                ChordMode::Leader,
-                &entries,
-                "No leader bindings configured",
-                &window_for_leader,
-                &tab_list,
-                &term_stack,
-                chord_timeout,
-            );
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::LeaderMode,
-        &action_leader_mode,
+        |action_leader_mode| {
+            let state = state.clone();
+            let chord_overlay = chord_overlay.clone();
+            let window_for_leader = window.clone();
+            let tab_list = tab_list.clone();
+            let term_stack = term_stack.clone();
+            let leader_map = keybindings.leader_map.clone();
+            action_leader_mode.connect_activate(move |_, _| {
+                if leader_map.is_empty() {
+                    show_error_toast("Leader mode is not configured");
+                    return;
+                }
+                let entries = leader_overlay_entries(&leader_map);
+                show_chord_overlay(
+                    &chord_overlay,
+                    &state,
+                    ChordMode::Leader,
+                    &entries,
+                    "No leader bindings configured",
+                    &window_for_leader,
+                    &tab_list,
+                    &term_stack,
+                    chord_timeout,
+                );
+            });
+        },
     );
 
     // F012: Ctrl+F5 chord overlay for quick workspace actions
-    let action_quick_action = gio::SimpleAction::new("quick-action", None);
-    {
-        let state = state.clone();
-        let chord_overlay = chord_overlay.clone();
-        let window_for_quick = window.clone();
-        let tab_list = tab_list.clone();
-        let term_stack = term_stack.clone();
-        let quick_action_map = keybindings.quick_action_map.clone();
-        action_quick_action.connect_activate(move |_, _| {
-            let actions = {
-                let st = state.borrow();
-                st.active_tab()
-                    .map(|tab| tab.discovered_actions.clone())
-                    .unwrap_or_default()
-            };
-            let entries = quick_action_overlay_entries(&actions, &quick_action_map);
-            show_chord_overlay(
-                &chord_overlay,
-                &state,
-                ChordMode::QuickAction,
-                &entries,
-                "No actions available",
-                &window_for_quick,
-                &tab_list,
-                &term_stack,
-                chord_timeout,
-            );
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::QuickAction,
-        &action_quick_action,
+        |action_quick_action| {
+            let state = state.clone();
+            let chord_overlay = chord_overlay.clone();
+            let window_for_quick = window.clone();
+            let tab_list = tab_list.clone();
+            let term_stack = term_stack.clone();
+            let quick_action_map = keybindings.quick_action_map.clone();
+            action_quick_action.connect_activate(move |_, _| {
+                let actions = {
+                    let st = state.borrow();
+                    st.active_tab()
+                        .map(|tab| tab.discovered_actions.clone())
+                        .unwrap_or_default()
+                };
+                let entries = quick_action_overlay_entries(&actions, &quick_action_map);
+                show_chord_overlay(
+                    &chord_overlay,
+                    &state,
+                    ChordMode::QuickAction,
+                    &entries,
+                    "No actions available",
+                    &window_for_quick,
+                    &tab_list,
+                    &term_stack,
+                    chord_timeout,
+                );
+            });
+        },
     );
 
     // Chord follow-up key controller (Capture phase on the window so VTE
@@ -2397,128 +2394,121 @@ fn install_split_actions(
     tab_list: &gtk::Box,
 ) {
     // F009: Ctrl+Shift+\ = split vertical
-    let action_split_v = gio::SimpleAction::new("split-vertical", None);
-    {
-        let state = state.clone();
-        let runtime = runtime.clone();
-        let term_stack = term_stack.clone();
-        let tab_list = tab_list.clone();
-        let window_for_split = window.clone();
-        action_split_v.connect_activate(move |_, _| {
-            let target_tab_id = {
-                let st = state.borrow();
-                st.active_tab().map(|tab| tab.id)
-            };
-            let do_split = {
-                let runtime = runtime.clone();
-                let term_stack = term_stack.clone();
-                let tab_list = tab_list.clone();
-                let window_for_split = window_for_split.clone();
-                move || {
-                    terminal::split_pane(
-                        &runtime,
-                        &term_stack,
-                        pane::SplitDirection::Vertical,
-                        &tab_list,
-                        &window_for_split,
-                    );
-                }
-            };
-            if let Some(tab_id) = target_tab_id {
-                terminal::validate_split_tmux_then(&state, &window_for_split, tab_id, do_split);
-            } else {
-                do_split();
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::SplitVertical,
-        &action_split_v,
+        |action_split_v| {
+            let state = state.clone();
+            let runtime = runtime.clone();
+            let term_stack = term_stack.clone();
+            let tab_list = tab_list.clone();
+            let window_for_split = window.clone();
+            action_split_v.connect_activate(move |_, _| {
+                let target_tab_id = {
+                    let st = state.borrow();
+                    st.active_tab().map(|tab| tab.id)
+                };
+                let do_split = {
+                    let runtime = runtime.clone();
+                    let term_stack = term_stack.clone();
+                    let tab_list = tab_list.clone();
+                    let window_for_split = window_for_split.clone();
+                    move || {
+                        terminal::split_pane(
+                            &runtime,
+                            &term_stack,
+                            pane::SplitDirection::Vertical,
+                            &tab_list,
+                            &window_for_split,
+                        );
+                    }
+                };
+                if let Some(tab_id) = target_tab_id {
+                    terminal::validate_split_tmux_then(&state, &window_for_split, tab_id, do_split);
+                } else {
+                    do_split();
+                }
+            });
+        },
     );
 
     // F009: Ctrl+Shift+- = split horizontal
-    let action_split_h = gio::SimpleAction::new("split-horizontal", None);
-    {
-        let state = state.clone();
-        let runtime = runtime.clone();
-        let term_stack = term_stack.clone();
-        let tab_list = tab_list.clone();
-        let window_for_split = window.clone();
-        action_split_h.connect_activate(move |_, _| {
-            let target_tab_id = {
-                let st = state.borrow();
-                st.active_tab().map(|tab| tab.id)
-            };
-            let do_split = {
-                let runtime = runtime.clone();
-                let term_stack = term_stack.clone();
-                let tab_list = tab_list.clone();
-                let window_for_split = window_for_split.clone();
-                move || {
-                    terminal::split_pane(
-                        &runtime,
-                        &term_stack,
-                        pane::SplitDirection::Horizontal,
-                        &tab_list,
-                        &window_for_split,
-                    );
-                }
-            };
-            if let Some(tab_id) = target_tab_id {
-                terminal::validate_split_tmux_then(&state, &window_for_split, tab_id, do_split);
-            } else {
-                do_split();
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::SplitHorizontal,
-        &action_split_h,
+        |action_split_h| {
+            let state = state.clone();
+            let runtime = runtime.clone();
+            let term_stack = term_stack.clone();
+            let tab_list = tab_list.clone();
+            let window_for_split = window.clone();
+            action_split_h.connect_activate(move |_, _| {
+                let target_tab_id = {
+                    let st = state.borrow();
+                    st.active_tab().map(|tab| tab.id)
+                };
+                let do_split = {
+                    let runtime = runtime.clone();
+                    let term_stack = term_stack.clone();
+                    let tab_list = tab_list.clone();
+                    let window_for_split = window_for_split.clone();
+                    move || {
+                        terminal::split_pane(
+                            &runtime,
+                            &term_stack,
+                            pane::SplitDirection::Horizontal,
+                            &tab_list,
+                            &window_for_split,
+                        );
+                    }
+                };
+                if let Some(tab_id) = target_tab_id {
+                    terminal::validate_split_tmux_then(&state, &window_for_split, tab_id, do_split);
+                } else {
+                    do_split();
+                }
+            });
+        },
     );
 
     // F009: Ctrl+Shift+W = close focused pane
-    let action_close_pane = gio::SimpleAction::new("close-pane", None);
-    {
-        let state = state.clone();
-        let runtime = runtime.clone();
-        let term_stack = term_stack.clone();
-        let tab_list = tab_list.clone();
-        action_close_pane.connect_activate(move |_, _| {
-            let (tab_id, pane_id) = {
-                let st = state.borrow();
-                let tab = match st.active_tab() {
-                    Some(t) => t,
-                    None => return,
-                };
-                (tab.id, tab.focused_pane_id)
-            };
-            let _ = terminal::close_pane(&runtime, &term_stack, Some(&tab_list), tab_id, pane_id);
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::ClosePane,
-        &action_close_pane,
+        |action_close_pane| {
+            let state = state.clone();
+            let runtime = runtime.clone();
+            let term_stack = term_stack.clone();
+            let tab_list = tab_list.clone();
+            action_close_pane.connect_activate(move |_, _| {
+                let (tab_id, pane_id) = {
+                    let st = state.borrow();
+                    let tab = match st.active_tab() {
+                        Some(t) => t,
+                        None => return,
+                    };
+                    (tab.id, tab.focused_pane_id)
+                };
+                let _ =
+                    terminal::close_pane(&runtime, &term_stack, Some(&tab_list), tab_id, pane_id);
+            });
+        },
     );
 
     // F022: Ctrl+Shift+Z = toggle focused pane zoom
-    let action_toggle_pane_zoom = gio::SimpleAction::new("toggle-pane-zoom", None);
-    {
-        let state = state.clone();
-        action_toggle_pane_zoom.connect_activate(move |_, _| {
-            terminal::toggle_pane_zoom(&state);
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::TogglePaneZoom,
-        &action_toggle_pane_zoom,
+        |action_toggle_pane_zoom| {
+            let state = state.clone();
+            action_toggle_pane_zoom.connect_activate(move |_, _| {
+                terminal::toggle_pane_zoom(&state);
+            });
+        },
     );
 
     // F009: Ctrl+Shift+H/J/K/L = focus pane (vim-style navigation)
@@ -2540,12 +2530,7 @@ fn install_split_actions(
             pane::PaneNavigationDirection::Down,
         ),
     ] {
-        let action_name = action
-            .gaction_name()
-            .strip_prefix("win.")
-            .expect("focus actions are window actions");
-        let handler = gio::SimpleAction::new(action_name, None);
-        {
+        register_bindable_window_action(window, action_ledger, action, |handler| {
             let state = state.clone();
             let term_stack = term_stack.clone();
             let window_for_focus = window.clone();
@@ -2557,8 +2542,7 @@ fn install_split_actions(
                     &window_for_focus,
                 );
             });
-        }
-        add_bindable_window_action(window, action_ledger, action, &handler);
+        });
     }
 }
 
@@ -2571,142 +2555,143 @@ fn install_workspace_actions(
     tab_list: &gtk::Box,
 ) {
     // Ctrl+Alt+N = new workspace
-    let action_new_ws = gio::SimpleAction::new("new-workspace", None);
-    {
-        let state = state.clone();
-        let runtime = runtime.clone();
-        let term_stack = term_stack.clone();
-        let tab_list = tab_list.clone();
-        let window_for_ws = window.clone();
-        action_new_ws.connect_activate(move |_, _| {
-            // Capture only immutable in-memory context. Repository discovery
-            // follows on a worker so this GTK action creates a usable shell
-            // immediately even when the focused path sits on slow storage.
-            let cwd = {
-                let st = state.borrow();
-                crate::mise::discovery_dir(&st)
-            };
-            let ws_name = {
-                let st = state.borrow();
-                format!("Workspace {}", st.workspaces.len() + 1)
-            };
-
-            let ws_id = { runtime.create_workspace(&ws_name, None) };
-            let ws_origin = state
-                .borrow()
-                .workspaces
-                .iter()
-                .find(|workspace| workspace.id == ws_id)
-                .map(|workspace| workspace.work_origin.clone());
-            sidebar::add_workspace_header(&tab_list, &state, &term_stack, ws_id, &ws_name);
-
-            let tab_id =
-                terminal::create_terminal(&runtime, &term_stack, "Shell", Some(&cwd), None);
-            sidebar::add_tab_row(&tab_list, &state, &term_stack, tab_id, "Shell", true);
-            terminal::wire_tab_terminals(&state, &term_stack, &tab_list, &window_for_ws, tab_id);
-
-            let state_for_apply = state.clone();
-            let tab_list_for_apply = tab_list.clone();
-            let request_key = format!("discover:new-workspace:{ws_id}");
-            let submission = git::spawn_async(
-                request_key,
-                move || git::discover(&cwd),
-                move |git_info| {
-                    let discovered_name = workspace_name_from_git_info(&git_info);
-                    let header_name = {
-                        let mut st = state_for_apply.borrow_mut();
-                        let Some(workspace) = st.workspaces.iter_mut().find(|workspace| {
-                            workspace.id == ws_id
-                                && ws_origin.as_deref() == Some(workspace.work_origin.as_str())
-                        }) else {
-                            return;
-                        };
-                        apply_git_info_to_workspace(workspace, &git_info);
-                        if let Some(name) = discovered_name.as_ref() {
-                            workspace.name = name.clone();
-                        }
-                        workspace.name.clone()
-                    };
-                    sidebar::set_workspace_header_label(
-                        &tab_list_for_apply,
-                        &state_for_apply,
-                        ws_id,
-                        &workspace_header_label(&header_name, &git_info),
-                    );
-                },
-            );
-            if matches!(submission, git::GitAsyncSubmission::Saturated) {
-                crate::show_toast(
-                    "Git metadata refresh is busy; workspace details will refresh later",
-                );
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::NewWorkspace,
-        &action_new_ws,
+        |action_new_ws| {
+            {
+                let state = state.clone();
+                let runtime = runtime.clone();
+                let term_stack = term_stack.clone();
+                let tab_list = tab_list.clone();
+                let window_for_ws = window.clone();
+                action_new_ws.connect_activate(move |_, _| {
+                    // Capture only immutable in-memory context. Repository discovery
+                    // follows on a worker so this GTK action creates a usable shell
+                    // immediately even when the focused path sits on slow storage.
+                    let cwd = {
+                        let st = state.borrow();
+                        crate::mise::discovery_dir(&st)
+                    };
+                    let ws_name = {
+                        let st = state.borrow();
+                        format!("Workspace {}", st.workspaces.len() + 1)
+                    };
+
+                    let ws_id = { runtime.create_workspace(&ws_name, None) };
+                    let ws_origin = state
+                        .borrow()
+                        .workspaces
+                        .iter()
+                        .find(|workspace| workspace.id == ws_id)
+                        .map(|workspace| workspace.work_origin.clone());
+                    sidebar::add_workspace_header(&tab_list, &state, &term_stack, ws_id, &ws_name);
+
+                    let tab_id =
+                        terminal::create_terminal(&runtime, &term_stack, "Shell", Some(&cwd), None);
+                    sidebar::add_tab_row(&tab_list, &state, &term_stack, tab_id, "Shell", true);
+                    terminal::wire_tab_terminals(
+                        &state,
+                        &term_stack,
+                        &tab_list,
+                        &window_for_ws,
+                        tab_id,
+                    );
+
+                    let state_for_apply = state.clone();
+                    let tab_list_for_apply = tab_list.clone();
+                    let request_key = format!("discover:new-workspace:{ws_id}");
+                    let submission = git::spawn_async(
+                        request_key,
+                        move || git::discover(&cwd),
+                        move |git_info| {
+                            let discovered_name = workspace_name_from_git_info(&git_info);
+                            let header_name = {
+                                let mut st = state_for_apply.borrow_mut();
+                                let Some(workspace) = st.workspaces.iter_mut().find(|workspace| {
+                                    workspace.id == ws_id
+                                        && ws_origin.as_deref()
+                                            == Some(workspace.work_origin.as_str())
+                                }) else {
+                                    return;
+                                };
+                                apply_git_info_to_workspace(workspace, &git_info);
+                                if let Some(name) = discovered_name.as_ref() {
+                                    workspace.name = name.clone();
+                                }
+                                workspace.name.clone()
+                            };
+                            sidebar::set_workspace_header_label(
+                                &tab_list_for_apply,
+                                &state_for_apply,
+                                ws_id,
+                                &workspace_header_label(&header_name, &git_info),
+                            );
+                        },
+                    );
+                    if matches!(submission, git::GitAsyncSubmission::Saturated) {
+                        crate::show_toast(
+                            "Git metadata refresh is busy; workspace details will refresh later",
+                        );
+                    }
+                });
+            }
+        },
     );
 
-    let action_previous_ws = gio::SimpleAction::new("previous-workspace", None);
-    {
-        let state = state.clone();
-        let term_stack = term_stack.clone();
-        let tab_list = tab_list.clone();
-        action_previous_ws.connect_activate(move |_, _| {
-            if sidebar::activate_previous_workspace(&tab_list, &state, &term_stack) {
-                if let Some(terminal) = get_active_terminal(&state) {
-                    terminal.grab_focus();
-                }
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::PreviousWorkspace,
-        &action_previous_ws,
+        |action_previous_ws| {
+            let state = state.clone();
+            let term_stack = term_stack.clone();
+            let tab_list = tab_list.clone();
+            action_previous_ws.connect_activate(move |_, _| {
+                if sidebar::activate_previous_workspace(&tab_list, &state, &term_stack) {
+                    if let Some(terminal) = get_active_terminal(&state) {
+                        terminal.grab_focus();
+                    }
+                }
+            });
+        },
     );
 
-    let action_next_ws = gio::SimpleAction::new("next-workspace", None);
-    {
-        let state = state.clone();
-        let term_stack = term_stack.clone();
-        let tab_list = tab_list.clone();
-        action_next_ws.connect_activate(move |_, _| {
-            if sidebar::activate_workspace_relative(&tab_list, &state, &term_stack, 1) {
-                if let Some(terminal) = get_active_terminal(&state) {
-                    terminal.grab_focus();
-                }
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::NextWorkspace,
-        &action_next_ws,
+        |action_next_ws| {
+            let state = state.clone();
+            let term_stack = term_stack.clone();
+            let tab_list = tab_list.clone();
+            action_next_ws.connect_activate(move |_, _| {
+                if sidebar::activate_workspace_relative(&tab_list, &state, &term_stack, 1) {
+                    if let Some(terminal) = get_active_terminal(&state) {
+                        terminal.grab_focus();
+                    }
+                }
+            });
+        },
     );
 
-    let action_prev_ws = gio::SimpleAction::new("prev-workspace", None);
-    {
-        let state = state.clone();
-        let term_stack = term_stack.clone();
-        let tab_list = tab_list.clone();
-        action_prev_ws.connect_activate(move |_, _| {
-            if sidebar::activate_workspace_relative(&tab_list, &state, &term_stack, -1) {
-                if let Some(terminal) = get_active_terminal(&state) {
-                    terminal.grab_focus();
-                }
-            }
-        });
-    }
-    add_bindable_window_action(
+    register_bindable_window_action(
         window,
         action_ledger,
         keybindings::Action::PrevWorkspace,
-        &action_prev_ws,
+        |action_prev_ws| {
+            let state = state.clone();
+            let term_stack = term_stack.clone();
+            let tab_list = tab_list.clone();
+            action_prev_ws.connect_activate(move |_, _| {
+                if sidebar::activate_workspace_relative(&tab_list, &state, &term_stack, -1) {
+                    if let Some(terminal) = get_active_terminal(&state) {
+                        terminal.grab_focus();
+                    }
+                }
+            });
+        },
     );
 }
 
@@ -2826,6 +2811,7 @@ fn install_periodic_pollers(
     window: &adw::ApplicationWindow,
     broadcast_indicator: &gtk::Box,
     broadcast_label: &gtk::Label,
+    dashboard_in_flight: &crate::runtime_probe::ProbeInFlight,
 ) -> Rc<RefCell<Option<glib::SourceId>>> {
     // ── Agent status polling every 3s ──
     {
@@ -2904,22 +2890,31 @@ fn install_periodic_pollers(
 
     // ── tmux metadata polling every 5s ──
     {
+        let metadata_in_flight = crate::runtime_probe::ProbeInFlight::default();
+        let dashboard_in_flight = dashboard_in_flight.clone();
         let state = state.clone();
         let tab_list = tab_list.clone();
         let term_stack = term_stack.clone();
         let window = window.clone();
         glib::timeout_add_seconds_local(crate::tmux::TMUX_METADATA_POLL_SECONDS, move || {
-            crate::terminal::poll_tmux_metadata(&state, &tab_list);
-            crate::terminal::poll_dashboard_state(&state, &term_stack, &tab_list, &window);
+            crate::terminal::poll_tmux_metadata(&state, &tab_list, &metadata_in_flight);
+            crate::terminal::poll_dashboard_state(
+                &state,
+                &term_stack,
+                &tab_list,
+                &window,
+                &dashboard_in_flight,
+            );
             glib::ControlFlow::Continue
         });
     }
 
     // ── Host status polling every 15s ──
     {
+        let in_flight = crate::runtime_probe::ProbeInFlight::default();
         let state = state.clone();
         glib::timeout_add_seconds_local(15, move || {
-            crate::terminal::poll_host_status(&state);
+            crate::terminal::poll_host_status(&state, &in_flight);
             glib::ControlFlow::Continue
         });
     }
@@ -3107,12 +3102,16 @@ fn build_ui(app: &adw::Application, resume_agents_after_reload: bool) {
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("taarof")
+        .title(instance::display_name())
         .default_width(1200)
         .default_height(800)
         .content(&toast_overlay)
         .build();
-    window.set_icon_name(Some(DESKTOP_APP_ID));
+    if instance::session_name().as_deref() == Some("kmux") {
+        window.set_icon_name(app.application_id().as_deref());
+    } else {
+        window.set_icon_name(Some(DESKTOP_APP_ID));
+    }
 
     // The dock is built once so a runtime toggle is instant, but starts hidden
     // unless `[dock] visible = true`. Task and PR polling remain independently
@@ -3253,6 +3252,7 @@ fn build_ui(app: &adw::Application, resume_agents_after_reload: bool) {
                         ws.repo_root = saved_ws.repo_root.clone();
                         ws.is_worktree = saved_ws.is_worktree;
                         ws.working_tree_path = saved_ws.working_tree_path.clone();
+                        ws.missing_repo_path = saved_ws.missing_repo_path.clone();
                         ws.linked_issue = saved_ws.linked_issue.clone();
                         ws.tmux_backed = saved_ws.tmux_backed;
                         ws.host_config_name = saved_ws.host_config_name.clone();
@@ -3410,8 +3410,8 @@ fn build_ui(app: &adw::Application, resume_agents_after_reload: bool) {
         let request_key = format!("discover:restore-workspace:{workspace_id}");
         let submission = git::spawn_async(
             request_key,
-            move || git::discover(&discovery_path),
-            move |git_info| {
+            move || probe_restored_workspace_git(&discovery_path),
+            move |git_state| {
                 let mut st = state_for_apply.borrow_mut();
                 let Some(workspace) = st.workspaces.iter_mut().find(|workspace| {
                     workspace.id == workspace_id
@@ -3419,16 +3419,22 @@ fn build_ui(app: &adw::Application, resume_agents_after_reload: bool) {
                 }) else {
                     return;
                 };
-                apply_git_info_to_workspace(workspace, &git_info);
+                apply_restored_git_state_to_workspace(workspace, &git_state);
                 let workspace_name = workspace.name.clone();
                 drop(st);
+                let header = match &git_state {
+                    RestoredWorkspaceGitState::Found(git_info) => {
+                        workspace_header_label(&workspace_name, git_info)
+                    }
+                    RestoredWorkspaceGitState::MissingDirectory(_) => workspace_name,
+                };
                 // Repaint only after the identity check above; a removed/reused
                 // workspace can never receive a late worker result.
                 sidebar::set_workspace_header_label(
                     &tab_list_for_apply,
                     &state_for_apply,
                     workspace_id,
-                    &workspace_header_label(&workspace_name, &git_info),
+                    &header,
                 );
             },
         );
@@ -3456,7 +3462,14 @@ fn build_ui(app: &adw::Application, resume_agents_after_reload: bool) {
         }
     }
 
-    crate::terminal::poll_dashboard_state(&state, &term_stack, &tab_list, &window);
+    let dashboard_in_flight = crate::runtime_probe::ProbeInFlight::default();
+    crate::terminal::poll_dashboard_state(
+        &state,
+        &term_stack,
+        &tab_list,
+        &window,
+        &dashboard_in_flight,
+    );
 
     {
         let restore_legend = restore_legend.clone();
@@ -3552,6 +3565,7 @@ fn build_ui(app: &adw::Application, resume_agents_after_reload: bool) {
         &window,
         &broadcast_indicator,
         &broadcast_label,
+        &dashboard_in_flight,
     );
     install_update_watcher(&update_pending_button);
 
@@ -3739,8 +3753,9 @@ fn build_ui(app: &adw::Application, resume_agents_after_reload: bool) {
     let session_saved = Rc::new(Cell::new(false));
     let socket_cleaned = Rc::new(Cell::new(false));
 
-    // ── Save session on window close + clean up socket ──
-    {
+    // All exit paths share the same resource hooks and admission guard. The
+    // guard is set before any hook can reenter close/quit on the GTK context.
+    let shutdown_cleanup: Rc<dyn Fn()> = {
         let state = state.clone();
         let session_writer = session_writer.clone();
         let tab_list = tab_list.clone();
@@ -3748,79 +3763,95 @@ fn build_ui(app: &adw::Application, resume_agents_after_reload: bool) {
         let session_saved = session_saved.clone();
         let socket_cleaned = socket_cleaned.clone();
         let socket_path = socket_path.clone();
-        let http_dir_for_close = http_runtime_dir_for_cleanup.clone();
-        let auto_save_source_close = auto_save_source.clone();
-        let live_config_watcher_close = live_config_watcher.clone();
+        let http_dir = http_runtime_dir_for_cleanup.clone();
+        let auto_save_source = auto_save_source.clone();
+        let live_config_watcher = live_config_watcher.clone();
+        let started = Cell::new(false);
+        Rc::new(move || {
+            app_session::shutdown_once(&started, &|| {
+                run_shutdown_cleanup(
+                    &state,
+                    &ShutdownHooks {
+                        stop_background: &|| {
+                            if let Some(watcher) = &live_config_watcher {
+                                watcher.cancel();
+                            }
+                            // Cancel the periodic auto-save so it cannot race with
+                            // the final shutdown save.
+                            if let Some(source_id) = auto_save_source.borrow_mut().take() {
+                                source_id.remove();
+                            }
+                        },
+                        save_session: &|| {
+                            app_session::save_session_once(
+                                &session_saved,
+                                &session_writer,
+                                &state,
+                                &tab_list,
+                                &window_ref,
+                            );
+                        },
+                        release_endpoints: &|| {
+                            cleanup_socket_once(&socket_cleaned, socket_path.as_deref());
+                            if let Some(dir) = &http_dir {
+                                http::cleanup_token_file(dir);
+                            }
+                        },
+                    },
+                );
+            })
+        })
+    };
+    {
+        let cleanup = shutdown_cleanup.clone();
         window.connect_close_request(move |_win| {
-            if let Some(watcher) = &live_config_watcher_close {
-                watcher.cancel();
-            }
-            // Cancel the periodic auto-save so it cannot race with the final
-            // shutdown save below.
-            if let Some(source_id) = auto_save_source_close.borrow_mut().take() {
-                source_id.remove();
-            }
-            app_session::save_session_once(
-                &session_saved,
-                &session_writer,
-                &state,
-                &tab_list,
-                &window_ref,
-            );
-            flush_history(&state);
-            cleanup_socket_once(&socket_cleaned, socket_path.as_deref());
-            if let Some(dir) = &http_dir_for_close {
-                http::cleanup_token_file(dir);
-            }
+            cleanup();
             glib::Propagation::Proceed
         });
     }
 
     {
-        let runtime = runtime.clone();
-        let socket_cleaned = socket_cleaned.clone();
-        let socket_path = socket_path.clone();
-        let http_dir_for_shutdown = http_runtime_dir_for_cleanup.clone();
-        let live_config_watcher_shutdown = live_config_watcher.clone();
+        let state = state.clone();
+        let cleanup = shutdown_cleanup.clone();
         app.connect_shutdown(move |_| {
-            if let Some(watcher) = &live_config_watcher_shutdown {
-                watcher.cancel();
-            }
-            runtime.emit_event(
-                "session_stopping",
-                serde_json::json!({
-                    "session_name": crate::instance::session_name(),
-                }),
+            run_application_shutdown_with(
+                &state,
+                cleanup.as_ref(),
+                &crate::diagnostics::enqueue_shutdown_diagnostic,
+                &|message| eprintln!("taarof: {message}"),
             );
-            crate::diagnostics::record_lifecycle(
-                "shutdown",
-                "taarof session stopping",
-                Some(serde_json::json!({
-                    "pid": std::process::id(),
-                    "session_name": crate::instance::session_name(),
-                })),
-            );
-            flush_history(&runtime.shared_state());
-            cleanup_socket_once(&socket_cleaned, socket_path.as_deref());
-            if let Some(dir) = &http_dir_for_shutdown {
-                http::cleanup_token_file(dir);
-            }
         });
     }
 
-    app_session::install_signal_cleanup(
-        app,
-        &session_writer,
-        &state,
-        &tab_list,
-        &window,
-        &session_saved,
-        &socket_cleaned,
-        socket_path.as_deref(),
-        &auto_save_source,
-    );
+    app_session::install_signal_cleanup(app, &shutdown_cleanup);
 
     window.present();
+}
+
+/// Production application-shutdown coordination, also used with private real
+/// writers/sinks in held-lock regressions. Admission never waits for sinks.
+fn run_application_shutdown_with(
+    state: &Rc<RefCell<AppState>>,
+    cleanup: &dyn Fn(),
+    enqueue: &dyn Fn(crate::diagnostics::DiagnosticRecord) -> bool,
+    report: &dyn Fn(&str),
+) {
+    let session_name = crate::instance::session_name();
+    state.borrow_mut().event_store.emit_with_drop_reporter(
+        "session_stopping",
+        serde_json::json!({ "session_name": session_name }),
+        &|message, details| {
+            crate::diagnostics::report_application_shutdown_drop_with(
+                message, details, enqueue, report,
+            )
+        },
+    );
+    crate::diagnostics::report_application_shutdown_lifecycle_with(
+        session_name.as_deref(),
+        enqueue,
+        report,
+    );
+    cleanup();
 }
 
 fn cleanup_socket_once(cleaned: &Cell<bool>, socket_path: Option<&std::path::Path>) {
@@ -3832,10 +3863,90 @@ fn cleanup_socket_once(cleaned: &Cell<bool>, socket_path: Option<&std::path::Pat
     }
 }
 
-pub(crate) fn flush_history(state: &Rc<RefCell<AppState>>) {
+/// Budget for the work ledger's shutdown barrier. History keeps its own
+/// timeout; the two waits run back to back on the GTK thread during exit.
+const WORK_LEDGER_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+
+/// Host-specific steps around the shared persistence barrier. The GTK
+/// handlers supply live closures; tests supply recorders.
+pub(crate) struct ShutdownHooks<'a> {
+    pub(crate) stop_background: &'a dyn Fn(),
+    pub(crate) save_session: &'a dyn Fn(),
+    pub(crate) release_endpoints: &'a dyn Fn(),
+}
+
+/// Cleanup shared by window close, signal cleanup, and application shutdown:
+/// stop background sources, save the session, drain ledger and history, then
+/// release IPC endpoints. The ledger barrier executes at most once however
+/// many paths run, and its outcome is returned for the caller's inspection.
+pub(crate) fn run_shutdown_cleanup(
+    state: &Rc<RefCell<AppState>>,
+    hooks: &ShutdownHooks<'_>,
+) -> work_ledger::LedgerShutdown {
+    run_shutdown_cleanup_within(
+        state,
+        hooks,
+        WORK_LEDGER_SHUTDOWN_BUDGET,
+        &report_ledger_shutdown_incomplete,
+    )
+}
+
+fn run_shutdown_cleanup_within(
+    state: &Rc<RefCell<AppState>>,
+    hooks: &ShutdownHooks<'_>,
+    ledger_budget: Duration,
+    report_incomplete: &dyn Fn(&str),
+) -> work_ledger::LedgerShutdown {
+    run_shutdown_cleanup_with_probe_drain(
+        state,
+        hooks,
+        ledger_budget,
+        report_incomplete,
+        &crate::diagnostics::shutdown_probe_transitions,
+    )
+}
+
+fn run_shutdown_cleanup_with_probe_drain(
+    state: &Rc<RefCell<AppState>>,
+    hooks: &ShutdownHooks<'_>,
+    ledger_budget: Duration,
+    report_incomplete: &dyn Fn(&str),
+    drain_probes: &dyn Fn(),
+) -> work_ledger::LedgerShutdown {
+    (hooks.stop_background)();
+    (hooks.save_session)();
+    // The ledger barrier runs before the history flush because ledger appends
+    // feed history.
+    let ledger = flush_work_ledger_for_shutdown(state, ledger_budget, report_incomplete);
+    drain_probes();
     if let Err(error) = state.borrow().history.flush() {
         eprintln!("taarof: could not flush history during shutdown: {error}");
     }
+    (hooks.release_endpoints)();
+    ledger
+}
+
+fn flush_work_ledger_for_shutdown(
+    state: &Rc<RefCell<AppState>>,
+    budget: Duration,
+    report_incomplete: &dyn Fn(&str),
+) -> work_ledger::LedgerShutdown {
+    let outcome = state.borrow_mut().work_ledger.shutdown_persistence(budget);
+    match &outcome {
+        work_ledger::LedgerShutdown::TimedOut => report_incomplete(&format!(
+            "work ledger persistence incomplete at shutdown: timed out after {}ms",
+            budget.as_millis()
+        )),
+        work_ledger::LedgerShutdown::Failed(error) => report_incomplete(&format!(
+            "work ledger persistence incomplete at shutdown: {error}"
+        )),
+        _ => {}
+    }
+    outcome
+}
+
+fn report_ledger_shutdown_incomplete(message: &str) {
+    crate::diagnostics::report_ledger_shutdown(message);
 }
 
 /// Escape special PCRE2 regex characters in a string for literal matching.
@@ -3866,9 +3977,1032 @@ pub fn get_active_terminal(state: &Rc<RefCell<AppState>>) -> Option<vte::Termina
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parameterized_focus_pane_remains_application_scoped() {
+        use super::*;
+        let application_actions = gio::SimpleActionGroup::new();
+        let handler = focus_pane_notification_action();
+        application_actions.add_action(&handler);
+        assert_eq!(
+            handler.parameter_type().as_deref(),
+            Some(glib::VariantTy::STRING)
+        );
+        assert!(keybindings::Action::ALL.iter().all(|action| {
+            action.gaction_name() != "win.focus-pane" && action.gaction_name() != "app.focus-pane"
+        }));
+        assert_eq!(handler.name(), "focus-pane");
+    }
+
+    #[test]
+    fn typed_window_registration_installs_configured_handlers_and_checks_actual_map() {
+        use super::*;
+        let group = gio::SimpleActionGroup::new();
+        let mut ledger = keybindings::WindowActionLedger::default();
+        let activated = Rc::new(Cell::new(false));
+        for &action in keybindings::Action::ALL {
+            if !action.gaction_name().starts_with("win.") {
+                continue;
+            }
+            let activated = activated.clone();
+            register_bindable_window_action(&group, &mut ledger, action, |handler| {
+                assert_eq!(
+                    handler.name(),
+                    action.gaction_name().trim_start_matches("win.")
+                );
+                assert!(handler.parameter_type().is_none());
+                handler.connect_activate(move |_, _| activated.set(true));
+            });
+        }
+        validate_window_action_contract(&group, &ledger);
+        group.activate_action("new-tab", None);
+        assert!(activated.get());
+
+        group.remove_action("new-tab");
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            validate_window_action_contract(&group, &ledger);
+        }))
+        .is_err());
+        register_bindable_window_action(&group, &mut ledger, keybindings::Action::NewTab, |_| {});
+        assert!(ledger.validate().unwrap_err().contains("duplicate"));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            validate_window_action_contract(&group, &ledger);
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn typed_window_registration_rejects_bypass_and_missing_installer() {
+        use super::*;
+        let group = gio::SimpleActionGroup::new();
+        let mut ledger = keybindings::WindowActionLedger::default();
+        for &action in keybindings::Action::ALL {
+            if action.gaction_name().starts_with("win.") {
+                register_bindable_window_action(&group, &mut ledger, action, |_| {});
+            }
+        }
+        group.add_action(&gio::SimpleAction::new("bypass", None));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            validate_window_action_contract(&group, &ledger);
+        }))
+        .is_err());
+        assert!(keybindings::WindowActionLedger::default()
+            .validate()
+            .is_err());
+    }
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    fn ledger_shutdown_state(
+        label: &str,
+        write: impl Fn(&Path, &str) -> std::io::Result<()> + Send + 'static,
+    ) -> (Rc<RefCell<AppState>>, PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "taarof-ledger-shutdown-{label}-{}-{}.json",
+            std::process::id(),
+            events::unix_time_ms()
+        ));
+        let mut state = AppState::new();
+        state.work_ledger = work_ledger::WorkLedger::with_test_writer("test", path.clone(), write);
+        (Rc::new(RefCell::new(state)), path)
+    }
+
+    fn attention_preferences() -> work_ledger::WorkStreamPreferences {
+        work_ledger::WorkStreamPreferences {
+            filter: work_ledger::WorkStreamFilter::Attention,
+            ..Default::default()
+        }
+    }
+
+    /// Records which shutdown hooks ran, in order. When built by
+    /// [`LatchedLedger::hooks`], it also announces cleanup entry from the
+    /// session-save hook and, inside the endpoint-release hook, records how
+    /// many ledger writes had completed and flags the release.
+    #[derive(Default)]
+    struct HookLog {
+        steps: RefCell<Vec<&'static str>>,
+        released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        cleanup_entered: Option<std::sync::mpsc::Sender<()>>,
+        ledger_completed: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+        completed_at_release: std::cell::Cell<Option<usize>>,
+    }
+
+    impl HookLog {
+        fn run<R>(&self, cleanup: impl FnOnce(&ShutdownHooks<'_>) -> R) -> R {
+            cleanup(&ShutdownHooks {
+                stop_background: &|| self.steps.borrow_mut().push("stop"),
+                save_session: &|| {
+                    self.steps.borrow_mut().push("save");
+                    if let Some(entered) = &self.cleanup_entered {
+                        let _ = entered.send(());
+                    }
+                },
+                release_endpoints: &|| {
+                    self.steps.borrow_mut().push("release");
+                    self.completed_at_release.set(
+                        self.ledger_completed
+                            .as_ref()
+                            .map(|done| done.load(std::sync::atomic::Ordering::SeqCst)),
+                    );
+                    self.released
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                },
+            })
+        }
+    }
+
+    /// A ledger whose writer reports each write and then waits at a gate. The
+    /// first write is already held when this returns; a final preferences
+    /// change is queued behind it.
+    ///
+    /// `gate` is declared first so it drops before `state`: a failing test
+    /// then releases the writer instead of deadlocking the worker join.
+    struct LatchedLedger {
+        gate: std::sync::mpsc::Sender<()>,
+        state: Rc<RefCell<AppState>>,
+        path: PathBuf,
+        entered: Option<std::sync::mpsc::Receiver<()>>,
+        writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        completed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn latched_ledger(label: &str) -> LatchedLedger {
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (gate, gate_rx) = std::sync::mpsc::channel::<()>();
+        let gate_rx = std::sync::Mutex::new(gate_rx);
+        let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = writes.clone();
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finished = completed.clone();
+        let (state, path) = ledger_shutdown_state(label, move |path, json| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = gate_rx.lock().unwrap().recv();
+            std::fs::write(path, json)?;
+            finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        state
+            .borrow_mut()
+            .set_work_stream_preferences(attention_preferences());
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer should be held at the latch");
+        state
+            .borrow_mut()
+            .set_work_stream_preferences(history_preferences());
+        LatchedLedger {
+            state,
+            path,
+            entered: Some(entered),
+            gate,
+            writes,
+            completed,
+        }
+    }
+
+    impl LatchedLedger {
+        /// Hooks that report cleanup entry on `cleanup_entered` and record,
+        /// inside the endpoint-release hook, how many ledger writes finished.
+        fn hooks(&self, cleanup_entered: std::sync::mpsc::Sender<()>) -> HookLog {
+            HookLog {
+                cleanup_entered: Some(cleanup_entered),
+                ledger_completed: Some(self.completed.clone()),
+                ..HookLog::default()
+            }
+        }
+
+        /// Drives the writer from another thread while the GTK thread sits in
+        /// cleanup. Nothing is released until cleanup has started; the final
+        /// snapshot's write is then held while the thread checks that
+        /// cleanup has neither released endpoints nor seen the write finish.
+        /// Returns whether cleanup was still waiting at that point.
+        fn release_once_cleanup_waits(
+            &mut self,
+            cleanup_entered: std::sync::mpsc::Receiver<()>,
+            released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> std::thread::JoinHandle<bool> {
+            let gate = self.gate.clone();
+            let entered = self.entered.take().expect("latch released once");
+            let completed = self.completed.clone();
+            std::thread::spawn(move || {
+                cleanup_entered
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("cleanup should start");
+                // The first write is still held, so cleanup cannot have seen
+                // an acknowledgement yet.
+                assert_eq!(completed.load(std::sync::atomic::Ordering::SeqCst), 0);
+                gate.send(()).unwrap();
+                entered
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("final snapshot write should start");
+                let waiting = !released.load(std::sync::atomic::Ordering::SeqCst)
+                    && completed.load(std::sync::atomic::Ordering::SeqCst) == 1;
+                gate.send(()).unwrap();
+                waiting
+            })
+        }
+
+        fn saved_filter(&self) -> serde_json::Value {
+            let saved: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&self.path).unwrap()).unwrap();
+            saved["view"]["filter"].clone()
+        }
+
+        fn reopened_filter(&self) -> work_ledger::WorkStreamFilter {
+            work_ledger::WorkLedger::with_test_writer("test", self.path.clone(), |_, _| Ok(()))
+                .view_preferences()
+                .filter
+        }
+    }
+
+    fn history_preferences() -> work_ledger::WorkStreamPreferences {
+        work_ledger::WorkStreamPreferences {
+            filter: work_ledger::WorkStreamFilter::History,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn application_shutdown_app_first_returns_with_journal_held_and_full_ring() {
+        application_shutdown_with_sink_held(false, false, 2);
+    }
+
+    #[test]
+    fn application_shutdown_app_first_returns_with_history_held_and_full_ring() {
+        application_shutdown_with_sink_held(false, true, 2);
+    }
+
+    #[test]
+    fn application_shutdown_cleanup_first_returns_with_journal_held_and_full_ring() {
+        application_shutdown_with_sink_held(true, false, 2);
+    }
+
+    #[test]
+    fn application_shutdown_cleanup_first_returns_with_history_held_and_full_ring() {
+        application_shutdown_with_sink_held(true, true, 2);
+    }
+
+    #[test]
+    fn application_shutdown_app_first_reports_full_writer_with_journal_held() {
+        application_shutdown_with_sink_held(false, false, 1);
+    }
+
+    fn application_shutdown_with_sink_held(
+        cleanup_first: bool,
+        hold_history: bool,
+        writer_capacity: usize,
+    ) {
+        use crate::diagnostics::{
+            self, probe_writer::ProbeWriter, DiagnosticJournal, DiagnosticRetention,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc, Arc, Mutex,
+        };
+        let label = format!("app-{cleanup_first}-{hold_history}-{writer_capacity}");
+        let directory = std::env::temp_dir().join(format!(
+            "taarof-shutdown-{label}-{}-{}",
+            std::process::id(),
+            events::unix_time_ms()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        #[cfg(feature = "history")]
+        let (history_handle, history_reader) = crate::history::HistoryHandle::open_at(
+            crate::history::HistoryConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            directory.join("history.sqlite3"),
+        );
+        #[cfg(not(feature = "history"))]
+        let history_handle = AppState::new().history;
+        let journal = Arc::new(Mutex::new(DiagnosticJournal::new_with_paths(
+            None,
+            None,
+            DiagnosticRetention::default(),
+        )));
+        let history = Arc::new(Mutex::new(Some(history_handle.clone())));
+        let journal_guard = (!hold_history).then(|| journal.lock().unwrap());
+        let history_guard = hold_history.then(|| history.lock().unwrap());
+        let sink_journal = journal.clone();
+        let sink_history = history.clone();
+        let (entered, waiting) = mpsc::channel();
+        let (written, observed) = mpsc::channel();
+        let writer = Arc::new(ProbeWriter::start(writer_capacity, move |record| {
+            let first = record.action == "host-status";
+            let result = diagnostics::persist_probe_record(
+                record.clone(),
+                &sink_journal,
+                &sink_history,
+                &|_| {
+                    if first {
+                        entered.send(()).unwrap();
+                    }
+                },
+            );
+            written.send(record).unwrap();
+            result
+        }));
+        assert!(writer.enqueue(diagnostics::probe_transition_record(
+            "host-status",
+            false,
+            "probe host-status is error".into(),
+            serde_json::json!({})
+        )));
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let caller_writer = writer.clone();
+        let caller_history = history_handle.clone();
+        let caller_directory = directory.clone();
+        let (finished, completion) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let ledger_writes = Arc::new(AtomicUsize::new(0));
+            let counted_ledger = ledger_writes.clone();
+            let (state, ledger_path) = ledger_shutdown_state(&label, move |path, content| {
+                counted_ledger.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(path, content)
+            });
+            {
+                let mut state = state.borrow_mut();
+                state.history = caller_history;
+                state.event_store = events::EventStore::with_capacity(2);
+                state.event_store.emit("before-one", serde_json::json!({}));
+                state.event_store.emit("before-two", serde_json::json!({}));
+                let history = state.history.clone();
+                state.event_store.install_history_sink(history);
+                state
+                    .work_ledger
+                    .set_view_preferences(attention_preferences());
+            }
+            let session_path = caller_directory.join("session.json");
+            let session_writes = Arc::new(AtomicUsize::new(0));
+            let counted_session = session_writes.clone();
+            let session_writer =
+                session::SessionWriter::for_test(session_path.clone(), move |path, content| {
+                    counted_session.fetch_add(1, Ordering::SeqCst);
+                    std::fs::write(path, content)
+                })
+                .unwrap();
+            let started = Cell::new(false);
+            let steps = RefCell::new(Vec::new());
+            let reports = RefCell::new(Vec::new());
+            let outcome = RefCell::new(None);
+            let barrier_calls = Cell::new(0);
+            let report = |message: &str| reports.borrow_mut().push(message.to_string());
+            let enqueue = |record: diagnostics::DiagnosticRecord| {
+                if record.action == "shutdown" {
+                    assert_eq!(
+                        state
+                            .borrow()
+                            .event_store
+                            .entries()
+                            .last()
+                            .unwrap()
+                            .event_type,
+                        "session_stopping"
+                    );
+                }
+                steps.borrow_mut().push(record.action.clone());
+                caller_writer.enqueue(record)
+            };
+            let cleanup = || {
+                app_session::shutdown_once(&started, &|| {
+                    barrier_calls.set(barrier_calls.get() + 1);
+                    *outcome.borrow_mut() = Some(run_shutdown_cleanup_with_probe_drain(
+                        &state,
+                        &ShutdownHooks {
+                            stop_background: &|| {
+                                steps
+                                    .borrow_mut()
+                                    .extend(["watcher".into(), "autosave".into()]);
+                            },
+                            save_session: &|| {
+                                steps.borrow_mut().push("save".into());
+                                session_writer
+                                    .shutdown(session::SessionCapture::new(
+                                        snapshot_session_state_for_test(&state.borrow()),
+                                    ))
+                                    .unwrap();
+                            },
+                            release_endpoints: &|| {
+                                steps.borrow_mut().extend(["socket".into(), "http".into()]);
+                            },
+                        },
+                        Duration::from_secs(2),
+                        &|message| {
+                            diagnostics::report_ledger_shutdown_with(message, &enqueue, &report)
+                        },
+                        &|| {
+                            assert!(
+                                ledger_path.exists(),
+                                "actual final ledger save precedes diagnostic drain"
+                            );
+                            steps
+                                .borrow_mut()
+                                .extend(["barrier".into(), "drain".into()]);
+                            diagnostics::drain_probe_writer_with(
+                                &caller_writer,
+                                Duration::from_millis(10),
+                                &report,
+                            );
+                        },
+                    ));
+                })
+            };
+            if cleanup_first {
+                cleanup();
+            }
+            run_application_shutdown_with(&state, &cleanup, &enqueue, &report);
+            let writes_after_cleanup = ledger_writes.load(Ordering::SeqCst);
+            // Later window close and both signal paths use the same admission.
+            cleanup();
+            app_session::signal_cleanup(&cleanup);
+            app_session::signal_cleanup(&cleanup);
+            assert_eq!(ledger_writes.load(Ordering::SeqCst), writes_after_cleanup);
+            assert_eq!(barrier_calls.get(), 1);
+            assert_eq!(
+                *outcome.borrow(),
+                Some(work_ledger::LedgerShutdown::Durable)
+            );
+            assert_eq!(session_writes.load(Ordering::SeqCst), 1);
+            let saved: session::SessionStateV2 =
+                serde_json::from_str(&std::fs::read_to_string(session_path).unwrap()).unwrap();
+            assert_eq!(saved.version, 2);
+            assert!(!saved.workspaces.is_empty());
+            assert_eq!(state.borrow().event_store.dropped(), 1);
+            let events = state.borrow().event_store.entries();
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|event| (event.seq, event.event_type.as_str()))
+                    .collect::<Vec<_>>(),
+                [(2, "before-two"), (3, "session_stopping")]
+            );
+            let expected = if cleanup_first {
+                vec![
+                    "watcher",
+                    "autosave",
+                    "save",
+                    "barrier",
+                    "drain",
+                    "socket",
+                    "http",
+                    "ring-overflow",
+                    "shutdown",
+                ]
+            } else {
+                vec![
+                    "ring-overflow",
+                    "shutdown",
+                    "watcher",
+                    "autosave",
+                    "save",
+                    "barrier",
+                    "drain",
+                    "socket",
+                    "http",
+                ]
+            };
+            assert_eq!(*steps.borrow(), expected);
+            assert!(reports
+                .borrow()
+                .iter()
+                .any(|message| message.contains("drained=false")
+                    && message.contains("history durability requires its own flush")));
+            let rejected: Vec<_> = reports
+                .borrow()
+                .iter()
+                .filter(|message| {
+                    message.starts_with("application shutdown diagnostic persistence incomplete")
+                })
+                .cloned()
+                .collect();
+            assert_eq!(
+                rejected.len(),
+                if cleanup_first {
+                    2
+                } else if writer_capacity == 1 {
+                    1
+                } else {
+                    0
+                }
+            );
+            if cleanup_first {
+                assert!(rejected[0].contains("ring-overflow"));
+                assert!(rejected[1].contains("shutdown"));
+            } else if writer_capacity == 1 {
+                assert!(rejected[0].contains("shutdown"));
+            }
+            assert!(rejected
+                .iter()
+                .all(|message| message.contains("history durability remains unknown")));
+            let reporting = reports.into_inner();
+            finished.send(reporting).unwrap();
+            let _ = std::fs::remove_file(ledger_path);
+        });
+        // The controller thread retains the ACTUAL sink guard until the
+        // production-used caller has returned, not until a logging hook fires.
+        let returned = completion.recv_timeout(Duration::from_secs(5));
+        let returned_before_release = returned.is_ok();
+        let still_waiting = observed.try_recv().is_err();
+        drop(journal_guard);
+        drop(history_guard);
+        caller.join().unwrap();
+        assert!(
+            returned_before_release,
+            "application shutdown waited for the held diagnostic sink"
+        );
+        assert!(
+            still_waiting,
+            "the diagnostic sink was not held through caller return"
+        );
+        let reports = returned.unwrap();
+        assert!(reports
+            .iter()
+            .any(|message| message.contains("drained=false")));
+        let expected_actions = if cleanup_first {
+            vec!["host-status"]
+        } else if writer_capacity == 1 {
+            vec!["host-status", "ring-overflow"]
+        } else {
+            vec!["host-status", "ring-overflow", "shutdown"]
+        };
+        for action in &expected_actions {
+            let record = observed.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(&record.action, action);
+            if action == &"ring-overflow" {
+                let details = record.details.unwrap();
+                assert_eq!(details["dropped_total"], 1);
+                assert_eq!(details["capacity"], 2);
+                assert_eq!(details["dropped_seq"], 1);
+                assert_eq!(details["oldest_retained_seq"], 2);
+            }
+        }
+        // A late sink recovery cannot provide a new durable shutdown verdict.
+        assert_eq!(writer.shutdown(Duration::from_secs(2)), None);
+        history_handle.flush().unwrap();
+        #[cfg(feature = "history")]
+        {
+            let history = serde_json::to_string(
+                &history_reader
+                    .query(None, Some(100), Default::default())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(history.contains("session_stopping"));
+            assert_eq!(
+                history.contains("taarof session stopping"),
+                !cleanup_first && writer_capacity == 2
+            );
+        }
+        assert!(reports
+            .iter()
+            .all(|message| !message.contains("drained=true")));
+        assert_eq!(
+            journal.lock().unwrap().snapshot().recent.len(),
+            expected_actions.len()
+        );
+        // Temporary session/history files stay isolated; do not touch operator state.
+    }
+
+    #[test]
+    fn shared_shutdown_ledger_timeout_reaches_probe_timeout_with_journal_held() {
+        shutdown_ledger_incomplete_with_probe_sink_held(false, false);
+    }
+
+    #[test]
+    fn shared_shutdown_ledger_failure_reaches_probe_timeout_with_journal_held() {
+        shutdown_ledger_incomplete_with_probe_sink_held(true, false);
+    }
+
+    #[test]
+    fn shared_shutdown_ledger_timeout_reaches_probe_timeout_with_history_sink_held() {
+        shutdown_ledger_incomplete_with_probe_sink_held(false, true);
+    }
+
+    #[test]
+    fn shared_shutdown_ledger_failure_reaches_probe_timeout_with_history_sink_held() {
+        shutdown_ledger_incomplete_with_probe_sink_held(true, true);
+    }
+
+    fn shutdown_ledger_incomplete_with_probe_sink_held(ledger_fails: bool, hold_history: bool) {
+        use crate::diagnostics::{
+            self, probe_writer::ProbeWriter, DiagnosticJournal, DiagnosticRetention,
+        };
+        use std::sync::{mpsc, Arc, Mutex};
+        let (ledger_release, ledger_barrier) = mpsc::channel();
+        let (state, path) = ledger_shutdown_state(
+            if ledger_fails {
+                "probe-held-failed"
+            } else {
+                "probe-held-timeout"
+            },
+            move |_, _| {
+                if ledger_fails {
+                    Err(std::io::Error::other("injected ledger failure"))
+                } else {
+                    ledger_barrier.recv().unwrap();
+                    Ok(())
+                }
+            },
+        );
+        state
+            .borrow_mut()
+            .work_ledger
+            .set_view_preferences(attention_preferences());
+        let journal = Arc::new(Mutex::new(DiagnosticJournal::new_with_paths(
+            None,
+            None,
+            DiagnosticRetention::default(),
+        )));
+        let history = Arc::new(Mutex::new(None));
+        let journal_guard = (!hold_history).then(|| journal.lock().unwrap());
+        let history_guard = hold_history.then(|| history.lock().unwrap());
+        let sink_journal = journal.clone();
+        let sink_history = history.clone();
+        let (entered, waiting) = mpsc::channel();
+        let (written, observed) = mpsc::channel();
+        let writer = ProbeWriter::start(2, move |record| {
+            let first = record.action == "host-status";
+            let result = diagnostics::persist_probe_record(
+                record.clone(),
+                &sink_journal,
+                &sink_history,
+                &|_| {
+                    if first {
+                        entered.send(()).unwrap();
+                    }
+                },
+            );
+            written.send(record).unwrap();
+            result
+        });
+        assert!(writer.enqueue(diagnostics::probe_transition_record(
+            "host-status",
+            false,
+            "probe host-status is error".into(),
+            serde_json::json!({})
+        )));
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let reports = RefCell::new(Vec::new());
+        let report = |message: &str| reports.borrow_mut().push(message.to_string());
+        let ledger_report = |message: &str| {
+            diagnostics::report_ledger_shutdown_with(
+                message,
+                &|record| writer.enqueue(record),
+                &report,
+            )
+        };
+        let probe_budget = Duration::from_millis(10);
+        let drain = || diagnostics::drain_probe_writer_with(&writer, probe_budget, &report);
+        let hooks = HookLog::default();
+        let ledger_budget = if ledger_fails {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(10)
+        };
+        let started = std::time::Instant::now();
+        let outcome = hooks.run(|hooks| {
+            run_shutdown_cleanup_with_probe_drain(
+                &state,
+                hooks,
+                ledger_budget,
+                &ledger_report,
+                &drain,
+            )
+        });
+        assert!(
+            started.elapsed() < ledger_budget + probe_budget + Duration::from_secs(2),
+            "cleanup waited for held sink"
+        );
+        if ledger_fails {
+            assert!(matches!(outcome, work_ledger::LedgerShutdown::Failed(_)));
+        } else {
+            assert_eq!(outcome, work_ledger::LedgerShutdown::TimedOut);
+        }
+        assert_eq!(
+            *hooks.steps.borrow(),
+            ["stop", "save", "release"],
+            "independent history flush and release must remain reachable"
+        );
+        assert!(reports
+            .borrow()
+            .iter()
+            .any(|message| message.starts_with("work ledger persistence incomplete at shutdown:")));
+        assert!(reports.borrow().iter().any(
+            |message| message.contains("probe diagnostics shutdown incomplete: drained=false")
+        ));
+        assert!(
+            observed.try_recv().is_err(),
+            "sink must remain held through cleanup"
+        );
+        drop(journal_guard);
+        drop(history_guard);
+        if !ledger_fails {
+            ledger_release.send(()).unwrap();
+        }
+        let first = observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        let shutdown = observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.action, "host-status");
+        assert_eq!(
+            (
+                shutdown.level,
+                shutdown.category.as_str(),
+                shutdown.source.as_str(),
+                shutdown.action.as_str(),
+                shutdown.details
+            ),
+            (
+                diagnostics::DiagnosticLevel::Info,
+                "lifecycle",
+                "runtime",
+                "work_ledger_shutdown_incomplete",
+                None
+            )
+        );
+        assert!(shutdown
+            .message
+            .starts_with("work ledger persistence incomplete at shutdown:"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn shared_shutdown_drains_probe_writer_once_before_releasing_endpoints() {
+        use crate::diagnostics::probe_writer::ProbeWriter;
+        use std::sync::mpsc;
+        let state = Rc::new(RefCell::new(AppState::new()));
+        let (written, observed) = mpsc::channel();
+        let writer = ProbeWriter::start(2, move |record| {
+            written.send(record).unwrap();
+            Ok(())
+        });
+        assert!(writer.enqueue(crate::diagnostics::probe_transition_record(
+            "host-status",
+            true,
+            "probe host-status recovered".into(),
+            serde_json::json!({})
+        )));
+        let drain_count = Cell::new(0);
+        let released = Cell::new(0);
+        let hooks = ShutdownHooks {
+            stop_background: &|| {},
+            save_session: &|| {},
+            release_endpoints: &|| {
+                assert_eq!(drain_count.get(), 1);
+                if released.get() == 0 {
+                    assert_eq!(observed.try_recv().unwrap().action, "probe-recovered");
+                }
+                released.set(released.get() + 1);
+            },
+        };
+        let drain = || {
+            assert!(
+                state.try_borrow_mut().is_ok(),
+                "no AppState borrow during diagnostic drain"
+            );
+            if let Some(outcome) = writer.shutdown(Duration::from_secs(2)) {
+                assert!(outcome.completed);
+                assert_eq!((outcome.dropped, outcome.failed), (0, 0));
+                drain_count.set(drain_count.get() + 1);
+            }
+        };
+        let _ = run_shutdown_cleanup_with_probe_drain(
+            &state,
+            &hooks,
+            Duration::from_secs(2),
+            &|_| {},
+            &drain,
+        );
+        assert!(!writer.enqueue(crate::diagnostics::probe_transition_record(
+            "host-status",
+            true,
+            "late".into(),
+            serde_json::json!({})
+        )));
+        assert_eq!(
+            run_shutdown_cleanup_with_probe_drain(
+                &state,
+                &hooks,
+                Duration::from_secs(2),
+                &|_| {},
+                &drain
+            ),
+            work_ledger::LedgerShutdown::AlreadyShutDown
+        );
+        assert_eq!(released.get(), 2);
+    }
+
+    #[test]
+    fn close_first_shutdown_waits_for_final_ledger_snapshot_then_signal_skips_barrier() {
+        let mut ledger = latched_ledger("close-first");
+        let started = Cell::new(false);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let close = ledger.hooks(entered_tx);
+        let releaser = ledger.release_once_cleanup_waits(entered_rx, close.released.clone());
+
+        // Window close runs the shared cleanup while the final write is held.
+        close.run(|hooks| {
+            app_session::shutdown_once(&started, &|| {
+                assert_eq!(
+                    run_shutdown_cleanup(&ledger.state, hooks),
+                    work_ledger::LedgerShutdown::Durable
+                );
+            })
+        });
+        assert_eq!(
+            close.completed_at_release.get(),
+            Some(2),
+            "close cleanup released endpoints before the final ledger write finished"
+        );
+        assert!(
+            releaser.join().unwrap(),
+            "close cleanup returned while the final ledger write was still held"
+        );
+        assert_eq!(*close.steps.borrow(), ["stop", "save", "release"]);
+        assert_eq!(ledger.saved_filter(), serde_json::json!("history"));
+        let writes_after_close = ledger.writes.load(std::sync::atomic::Ordering::SeqCst);
+
+        // A later signal cannot rerun any resource hook or persistence barrier.
+        let signal = HookLog::default();
+        assert_eq!(
+            signal.run(
+                |hooks| app_session::signal_cleanup(&|| app_session::shutdown_once(
+                    &started,
+                    &|| {
+                        run_shutdown_cleanup(&ledger.state, hooks);
+                    }
+                ))
+            ),
+            glib::ControlFlow::Break
+        );
+        assert!(signal.steps.borrow().is_empty());
+        assert_eq!(
+            ledger.writes.load(std::sync::atomic::Ordering::SeqCst),
+            writes_after_close
+        );
+        assert_eq!(
+            HookLog::default().run(|hooks| run_shutdown_cleanup(&ledger.state, hooks)),
+            work_ledger::LedgerShutdown::AlreadyShutDown
+        );
+        assert_eq!(
+            ledger.reopened_filter(),
+            work_ledger::WorkStreamFilter::History
+        );
+        let _ = std::fs::remove_file(&ledger.path);
+    }
+
+    #[test]
+    fn signal_first_shutdown_waits_for_final_ledger_snapshot_then_close_skips_barrier() {
+        let mut ledger = latched_ledger("signal-first");
+        let started = Cell::new(false);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let signal = ledger.hooks(entered_tx);
+        let releaser = ledger.release_once_cleanup_waits(entered_rx, signal.released.clone());
+        assert_eq!(
+            signal.run(
+                |hooks| app_session::signal_cleanup(&|| app_session::shutdown_once(
+                    &started,
+                    &|| {
+                        run_shutdown_cleanup(&ledger.state, hooks);
+                    }
+                ))
+            ),
+            glib::ControlFlow::Break
+        );
+        assert_eq!(
+            signal.completed_at_release.get(),
+            Some(2),
+            "signal cleanup released endpoints before the final ledger write finished"
+        );
+        assert!(
+            releaser.join().unwrap(),
+            "signal cleanup returned while the final ledger write was still held"
+        );
+        assert_eq!(*signal.steps.borrow(), ["stop", "save", "release"]);
+        assert_eq!(ledger.saved_filter(), serde_json::json!("history"));
+        let writes_after_signal = ledger.writes.load(std::sync::atomic::Ordering::SeqCst);
+
+        // The window close that app.quit() triggers skips the barrier.
+        let close = HookLog::default();
+        close.run(|hooks| {
+            app_session::shutdown_once(&started, &|| {
+                run_shutdown_cleanup(&ledger.state, hooks);
+            })
+        });
+        assert!(close.steps.borrow().is_empty());
+        assert_eq!(
+            ledger.writes.load(std::sync::atomic::Ordering::SeqCst),
+            writes_after_signal
+        );
+        assert_eq!(
+            ledger.reopened_filter(),
+            work_ledger::WorkStreamFilter::History
+        );
+        let _ = std::fs::remove_file(&ledger.path);
+    }
+
+    #[test]
+    fn application_first_shutdown_saves_and_waits_then_all_other_paths_skip_cleanup() {
+        let mut ledger = latched_ledger("application-first");
+        let started = Cell::new(false);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let application = ledger.hooks(entered_tx);
+        let releaser = ledger.release_once_cleanup_waits(entered_rx, application.released.clone());
+        application.run(|hooks| {
+            app_session::shutdown_once(&started, &|| {
+                assert_eq!(
+                    run_shutdown_cleanup(&ledger.state, hooks),
+                    work_ledger::LedgerShutdown::Durable
+                );
+            });
+        });
+        assert_eq!(application.completed_at_release.get(), Some(2));
+        assert!(releaser.join().unwrap());
+        assert_eq!(*application.steps.borrow(), ["stop", "save", "release"]);
+        assert_eq!(ledger.saved_filter(), serde_json::json!("history"));
+        let writes = ledger.writes.load(std::sync::atomic::Ordering::SeqCst);
+        let later = HookLog::default();
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            assert_eq!(
+                later.run(|hooks| app_session::signal_cleanup(&|| {
+                    app_session::shutdown_once(&started, &|| {
+                        run_shutdown_cleanup(&ledger.state, hooks);
+                    });
+                })),
+                glib::ControlFlow::Break,
+                "signal {signal}"
+            );
+        }
+        later.run(|hooks| {
+            app_session::shutdown_once(&started, &|| {
+                run_shutdown_cleanup(&ledger.state, hooks);
+            })
+        });
+        assert!(later.steps.borrow().is_empty());
+        assert_eq!(
+            ledger.writes.load(std::sync::atomic::Ordering::SeqCst),
+            writes
+        );
+        let _ = std::fs::remove_file(&ledger.path);
+    }
+
+    #[test]
+    fn shared_shutdown_reports_blocked_ledger_writer_within_budget() {
+        let ledger = latched_ledger("blocked");
+        let reports = RefCell::new(Vec::new());
+        let hooks = HookLog::default();
+        let budget = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let outcome = hooks.run(|hooks| {
+            run_shutdown_cleanup_within(&ledger.state, hooks, budget, &|m| {
+                reports.borrow_mut().push(m.to_string())
+            })
+        });
+        let elapsed = started.elapsed();
+        assert_eq!(outcome, work_ledger::LedgerShutdown::TimedOut);
+        assert!(elapsed >= budget);
+        assert!(elapsed < budget + Duration::from_secs(2), "{elapsed:?}");
+        assert_eq!(*hooks.steps.borrow(), ["stop", "save", "release"]);
+        assert_eq!(
+            *reports.borrow(),
+            ["work ledger persistence incomplete at shutdown: timed out after 200ms"]
+        );
+        // Repeating cleanup neither waits again nor reports again.
+        let outcome = HookLog::default().run(|hooks| {
+            run_shutdown_cleanup_within(&ledger.state, hooks, budget, &|m| {
+                reports.borrow_mut().push(m.to_string())
+            })
+        });
+        assert_eq!(outcome, work_ledger::LedgerShutdown::AlreadyShutDown);
+        assert_eq!(reports.borrow().len(), 1);
+        drop(ledger.gate);
+        let _ = std::fs::remove_file(&ledger.path);
+    }
+
+    #[test]
+    fn shared_shutdown_reports_failed_ledger_write() {
+        let (state, path) = ledger_shutdown_state("failing", |_, _| {
+            Err(std::io::Error::other("injected write failure"))
+        });
+        state
+            .borrow_mut()
+            .set_work_stream_preferences(attention_preferences());
+        let reports = RefCell::new(Vec::new());
+        let outcome = HookLog::default().run(|hooks| {
+            run_shutdown_cleanup_within(&state, hooks, Duration::from_secs(5), &|m| {
+                reports.borrow_mut().push(m.to_string())
+            })
+        });
+        assert!(outcome.is_incomplete(), "unexpected outcome: {outcome:?}");
+        assert_eq!(reports.borrow().len(), 1);
+        assert!(
+            reports.borrow()[0].starts_with("work ledger persistence incomplete at shutdown: ")
+                && reports.borrow()[0].contains("injected write failure"),
+            "unexpected report: {:?}",
+            reports.borrow()
+        );
+        assert!(!path.exists());
+    }
 
     fn synthetic_agent_build_info(revision: &str, dirty: bool) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -4176,6 +5310,7 @@ mod tests {
             repo_root: Some("/repo/main".into()),
             is_worktree: true,
             working_tree_path: Some("/repo-feature".into()),
+            missing_repo_path: None,
             branch_name: Some("main".into()),
             linked_issue: None,
             tabs: Vec::new(),
@@ -4197,6 +5332,7 @@ mod tests {
             repo_root: Some("/repo/main".into()),
             is_worktree: false,
             working_tree_path: Some("/repo-feature".into()),
+            missing_repo_path: None,
             branch_name: Some("main".into()),
             linked_issue: None,
             tabs: Vec::new(),
@@ -4225,6 +5361,7 @@ mod tests {
             repo_root: None,
             is_worktree: false,
             working_tree_path: None,
+            missing_repo_path: None,
             branch_name: None,
             linked_issue: None,
             env_vars: HashMap::new(),
@@ -4282,6 +5419,62 @@ mod tests {
             workspace_header_label("Workspace", &git::GitInfo::default()),
             "Workspace"
         );
+    }
+
+    #[test]
+    fn restored_workspace_missing_directory_preserves_missing_path_and_clears_binding() {
+        let missing =
+            std::env::temp_dir().join(format!("taarof-missing-restored-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let missing_str = missing.to_string_lossy().into_owned();
+
+        let state = probe_restored_workspace_git(&missing_str);
+        assert!(matches!(
+            state,
+            RestoredWorkspaceGitState::MissingDirectory(ref path) if path == &missing_str
+        ));
+
+        let mut workspace = Workspace {
+            id: 1,
+            work_origin: crate::workspace::new_workspace_work_origin(),
+            name: "old-worktree".into(),
+            collapsed: false,
+            repo_root: Some("/repo/main".into()),
+            is_worktree: true,
+            working_tree_path: Some(missing_str.clone()),
+            missing_repo_path: None,
+            branch_name: Some("feature/old".into()),
+            linked_issue: None,
+            env_vars: HashMap::new(),
+            run_status: WorkspaceStatus::default(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            last_active_tab: None,
+            tmux_backed: false,
+            host_config_name: None,
+            host_status: crate::probe::ProbeSnapshot::default(),
+        };
+
+        apply_restored_git_state_to_workspace(&mut workspace, &state);
+        assert_eq!(workspace.repo_root, None);
+        assert_eq!(workspace.working_tree_path, None);
+        assert_eq!(workspace.branch_name, None);
+        assert!(!workspace.is_worktree);
+        assert_eq!(
+            workspace.missing_repo_path.as_deref(),
+            Some(missing_str.as_str())
+        );
+
+        let found = RestoredWorkspaceGitState::Found(git::GitInfo {
+            repo_root: Some("/repo/main".into()),
+            checkout_root: Some("/repo/main".into()),
+            branch: Some("main".into()),
+            is_dirty: false,
+            upstream: None,
+        });
+        apply_restored_git_state_to_workspace(&mut workspace, &found);
+        assert_eq!(workspace.repo_root.as_deref(), Some("/repo/main"));
+        assert_eq!(workspace.missing_repo_path, None);
     }
 
     #[test]

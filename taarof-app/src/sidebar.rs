@@ -57,6 +57,33 @@ struct WorkStreamUiState {
     palette: crate::work_ledger::WorkStreamPalette,
     filter: crate::work_ledger::WorkStreamFilter,
     filter_options: Vec<(String, crate::work_ledger::WorkStreamFilter)>,
+    rendered: Option<WorkStreamVisibleState>,
+}
+
+/// Exact model behind the widgets and their action closures. Compare projected
+/// truth, rather than sequence numbers: freshness can change without an event.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WorkStreamVisibleState {
+    projection: crate::work_ledger::WorkStreamProjection,
+    metadata: Vec<(String, crate::work_ledger::WorkStreamPaneMeta)>,
+    reconciliations: Vec<(u64, crate::work_ledger::WorkReconciliation)>,
+    truths: Vec<(u64, crate::work_ledger::TaskTruth)>,
+    restore_health: crate::work_ledger::WorkLedgerRestoreHealth,
+    summary: crate::work_ledger::TaskTruthSummary,
+    preferences: crate::work_ledger::WorkStreamPreferences,
+    options: Vec<(String, crate::work_ledger::WorkStreamFilter)>,
+    empty_ledger: bool,
+    ages: Vec<String>,
+}
+
+impl WorkStreamUiState {
+    fn needs_rebuild(&mut self, visible: WorkStreamVisibleState) -> bool {
+        if self.rendered.as_ref() == Some(&visible) {
+            return false;
+        }
+        self.rendered = Some(visible);
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +188,14 @@ fn compact_visibility_override(compact: bool, runtime_owned: bool) -> Option<boo
 }
 
 fn set_compact_hidden_visibility(widget: &gtk::Widget, compact: bool) {
+    if widget.has_css_class("development-designation") {
+        if let (Some(label), Some(channel)) = (
+            widget.downcast_ref::<gtk::Label>(),
+            crate::instance::development_label(),
+        ) {
+            label.set_text(&development_designation_text(channel, compact));
+        }
+    }
     if widget.has_css_class("compact-hidden") {
         if let Some(visible) =
             compact_visibility_override(compact, widget.has_css_class("runtime-visibility"))
@@ -175,11 +210,25 @@ fn set_compact_hidden_visibility(widget: &gtk::Widget, compact: bool) {
     }
 }
 
+fn development_designation_text(channel: &str, compact: bool) -> String {
+    if compact {
+        "DEV".to_string()
+    } else {
+        format!("DEVELOPMENT · {channel}")
+    }
+}
+
 fn sidebar_width_for_mode(compact: bool) -> i32 {
+    sidebar_width_for_mode_at_scale(compact, crate::config::font_scale())
+}
+
+/// The full sidebar grows with `[appearance].font_scale` so larger labels keep
+/// room to breathe. The compact rail holds icons only, so it stays fixed.
+fn sidebar_width_for_mode_at_scale(compact: bool, font_scale: f64) -> i32 {
     if compact {
         64
     } else {
-        220
+        (220.0 * font_scale.max(1.0)).round() as i32
     }
 }
 
@@ -197,7 +246,7 @@ pub fn apply_compact_mode(sidebar: &gtk::Box, compact: bool) {
 /// Build the sidebar: logo, scrollable tab list, new-tab button, session info.
 pub fn build_sidebar() -> Sidebar {
     let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    sidebar.set_width_request(220);
+    sidebar.set_width_request(sidebar_width_for_mode(false));
     sidebar.add_css_class("sidebar");
 
     // ── Majlis mark + wordmark ──
@@ -253,6 +302,17 @@ pub fn build_sidebar() -> Sidebar {
     }
     sidebar.append(&brand);
 
+    if let Some(channel) = crate::instance::development_label() {
+        let designation = gtk::Label::new(Some(&development_designation_text(channel, false)));
+        designation.add_css_class("development-designation");
+        designation.add_css_class("sidebar-section-label");
+        designation.add_css_class("warning");
+        designation.set_halign(gtk::Align::Start);
+        designation.set_tooltip_text(Some(&crate::instance::display_name()));
+        // Keep the designation visible even when compact mode hides the brand.
+        sidebar.append(&designation);
+    }
+
     // Divider
     let div = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     div.add_css_class("sidebar-divider");
@@ -289,7 +349,7 @@ pub fn build_sidebar() -> Sidebar {
     new_btn.add_css_class("new-tab-button");
     new_btn.add_css_class("compact-hidden");
     new_btn.connect_clicked(move |button| {
-        activate_window_action(button, crate::keybindings::Action::NewTab);
+        crate::keybindings::activate(button, crate::keybindings::Action::NewTab);
     });
     sidebar.append(&new_btn);
 
@@ -301,7 +361,7 @@ pub fn build_sidebar() -> Sidebar {
     tmux_btn.set_tooltip_text(Some(&tmux_ui.tooltip));
     tmux_btn.set_sensitive(tmux_ui.available);
     tmux_btn.connect_clicked(move |button| {
-        activate_window_action(button, crate::keybindings::Action::NewTmuxTab);
+        crate::keybindings::activate(button, crate::keybindings::Action::NewTmuxTab);
     });
     sidebar.append(&tmux_btn);
 
@@ -564,6 +624,7 @@ pub(crate) fn build_session_work_panel(
         palette: restored_work_view.palette,
         filter: restored_work_view.filter,
         filter_options: Vec::new(),
+        rendered: None,
     }));
     {
         let work_ui = work_ui.clone();
@@ -649,36 +710,41 @@ pub(crate) fn build_session_work_panel(
     panel
 }
 
-fn refresh_work_ledger(
-    widgets: &WorkStreamWidgets,
-    ui_state: &Rc<RefCell<WorkStreamUiState>>,
-    state: &Rc<RefCell<AppState>>,
-    tab_list: &gtk::Box,
-    term_stack: &gtk::Stack,
-) {
-    let adjustment = widgets.scroll.vadjustment();
-    let previous_scroll = adjustment.value();
-    let was_at_bottom =
-        work_stream_is_at_bottom(previous_scroll, adjustment.upper(), adjustment.page_size());
-    let focused_control = widgets
-        .controls
-        .borrow()
-        .iter()
-        .find_map(|(key, widget)| widget.has_focus().then(|| key.clone()));
-    widgets.controls.borrow_mut().clear();
-    while let Some(child) = widgets.legend.first_child() {
-        widgets.legend.remove(&child);
-    }
-    while let Some(child) = widgets.list.first_child() {
-        widgets.list.remove(&child);
-    }
-    let (records, metadata, reconciliations, record_truths, restore_health, truth_summary) = {
-        let st = state.borrow();
-        let records = st.work_ledger.records();
-        let metadata = work_stream_pane_metadata(&st, &records);
-        let latest_status_records = crate::work_ledger::latest_task_status_records(&records);
+type WorkStreamFilterOptions = Vec<(String, crate::work_ledger::WorkStreamFilter)>;
+
+struct WorkStreamPreparedModel {
+    visible: WorkStreamVisibleState,
+    projection: crate::work_ledger::WorkStreamProjection,
+    metadata: HashMap<String, crate::work_ledger::WorkStreamPaneMeta>,
+    reconciliations: HashMap<u64, crate::work_ledger::WorkReconciliation>,
+    record_truths: HashMap<u64, crate::work_ledger::TaskTruth>,
+    restore_health: crate::work_ledger::WorkLedgerRestoreHealth,
+    truth_summary: crate::work_ledger::TaskTruthSummary,
+    effective_view: crate::work_ledger::WorkStreamPreferences,
+    filter_update: Option<(WorkStreamFilterOptions, usize)>,
+    empty_ledger: bool,
+}
+
+/// GTK-free producer used by the refresh gate and renderer. The supplied clock
+/// controls displayed ages; process/activity freshness retains its existing
+/// wall/monotonic clock policy in the truth projector.
+fn prepare_work_stream_model(
+    st: &AppState,
+    ui: &mut WorkStreamUiState,
+    now: u64,
+) -> WorkStreamPreparedModel {
+    let records = st.work_ledger.iter_records().collect::<Vec<_>>();
+    let (metadata, reconciliations, record_truths, restore_health, truth_summary) = {
+        let metadata =
+            crate::work_ledger::work_stream_pane_metadata_from_records(st, records.iter().copied());
+        let latest_status_records =
+            crate::work_ledger::latest_task_status_records_from_iter(records.iter().copied());
         let truth_summary = crate::work_ledger::project_task_truth_summary(
-            &crate::work_ledger::task_truth_inputs(&st, &metadata),
+            &crate::work_ledger::task_truth_inputs_from_records(
+                st,
+                &metadata,
+                records.iter().copied(),
+            ),
         );
         let reconciliations = records
             .iter()
@@ -690,7 +756,7 @@ fn refresh_work_ledger(
                 (
                     record.seq,
                     crate::work_ledger::task_truth_for_record_with(
-                        &st,
+                        st,
                         &metadata,
                         &latest_status_records,
                         record,
@@ -699,7 +765,6 @@ fn refresh_work_ledger(
             })
             .collect::<HashMap<_, _>>();
         (
-            records,
             metadata,
             reconciliations,
             record_truths,
@@ -708,21 +773,20 @@ fn refresh_work_ledger(
         )
     };
 
-    let mut ui = ui_state.borrow_mut();
     let selected_filter = ui.filter.clone();
-    let mut projection = crate::work_ledger::project_work_stream(
-        &records,
+    let mut projection = crate::work_ledger::project_work_stream_from_records(
+        records.iter().copied(),
         &mut ui.palette,
         &selected_filter,
         &metadata,
     );
-    let options = work_stream_filter_options(&projection, &records);
+    let options = work_stream_filter_options(&projection, records.iter().copied());
     let (resolved_filter, _) = resolve_work_stream_filter_selection(&ui.filter, &options);
     if resolved_filter != ui.filter {
         ui.filter = resolved_filter;
         let selected_filter = ui.filter.clone();
-        projection = crate::work_ledger::project_work_stream(
-            &records,
+        projection = crate::work_ledger::project_work_stream_from_records(
+            records.iter().copied(),
             &mut ui.palette,
             &selected_filter,
             &metadata,
@@ -735,18 +799,114 @@ fn refresh_work_ledger(
     } else {
         None
     };
-    widgets.clear_pane.set_sensitive(matches!(
-        ui.filter,
-        crate::work_ledger::WorkStreamFilter::Pane(_)
-    ));
     let effective_view = crate::work_ledger::WorkStreamPreferences {
         palette: ui.palette.clone(),
         filter: ui.filter.clone(),
     };
+    let mut sorted_metadata = metadata
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<Vec<_>>();
+    sorted_metadata.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut sorted_reconciliations = reconciliations
+        .iter()
+        .map(|(key, value)| (*key, value.clone()))
+        .collect::<Vec<_>>();
+    sorted_reconciliations.sort_by_key(|item| item.0);
+    let mut sorted_truths = record_truths
+        .iter()
+        .map(|(key, value)| (*key, value.clone()))
+        .collect::<Vec<_>>();
+    sorted_truths.sort_by_key(|item| item.0);
+    let ages = projection
+        .entries
+        .iter()
+        .map(|entry| crate::work_ledger::format_age(entry.record.ts_unix_ms, now))
+        .chain(
+            truth_summary
+                .items
+                .iter()
+                .map(|truth| task_truth_labels_at(truth, now)),
+        )
+        .chain(
+            sorted_truths
+                .iter()
+                .map(|(_, truth)| task_truth_labels_at(truth, now)),
+        )
+        .collect();
+    let visible = WorkStreamVisibleState {
+        projection: projection.clone(),
+        metadata: sorted_metadata,
+        reconciliations: sorted_reconciliations,
+        truths: sorted_truths,
+        restore_health: restore_health.clone(),
+        summary: truth_summary.clone(),
+        preferences: effective_view.clone(),
+        options: ui.filter_options.clone(),
+        empty_ledger: records.is_empty(),
+        ages,
+    };
+    WorkStreamPreparedModel {
+        visible,
+        projection,
+        metadata,
+        reconciliations,
+        record_truths,
+        restore_health,
+        truth_summary,
+        effective_view,
+        filter_update,
+        empty_ledger: records.is_empty(),
+    }
+}
+
+fn refresh_work_ledger(
+    widgets: &WorkStreamWidgets,
+    ui_state: &Rc<RefCell<WorkStreamUiState>>,
+    state: &Rc<RefCell<AppState>>,
+    tab_list: &gtk::Box,
+    term_stack: &gtk::Stack,
+) {
+    let st = state.borrow();
+    let mut ui = ui_state.borrow_mut();
+    let now = crate::events::unix_time_ms();
+    let WorkStreamPreparedModel {
+        visible,
+        projection,
+        metadata,
+        reconciliations,
+        record_truths,
+        restore_health,
+        truth_summary,
+        effective_view,
+        filter_update,
+        empty_ledger,
+    } = prepare_work_stream_model(&st, &mut ui, now);
+    widgets.clear_pane.set_sensitive(matches!(
+        ui.filter,
+        crate::work_ledger::WorkStreamFilter::Pane(_)
+    ));
+    let unchanged = !ui.needs_rebuild(visible);
     drop(ui);
+    drop(st);
     state
         .borrow_mut()
         .set_work_stream_preferences(effective_view);
+    if unchanged {
+        return;
+    }
+    let adjustment = widgets.scroll.vadjustment();
+    let previous_scroll = adjustment.value();
+    let was_at_bottom =
+        work_stream_is_at_bottom(previous_scroll, adjustment.upper(), adjustment.page_size());
+    let focused_control = widgets
+        .controls
+        .borrow()
+        .iter()
+        .find_map(|(key, widget)| widget.has_focus().then(|| key.clone()));
+    widgets.controls.borrow_mut().clear();
+    crate::gtk_util::remove_all_children(&widgets.legend);
+    crate::gtk_util::remove_all_children(&widgets.list);
     if restore_health.status == "degraded" {
         let warning = gtk::Label::new(Some(
             restore_health
@@ -795,7 +955,7 @@ fn refresh_work_ledger(
                 format!(
                     "{}\n{}",
                     work_stream_legend_text(item),
-                    task_truth_labels(truth)
+                    task_truth_labels_at(truth, now)
                 )
             },
         );
@@ -805,7 +965,7 @@ fn refresh_work_ledger(
                 format!(
                     "{} · {}",
                     work_stream_legend_tooltip(item),
-                    task_truth_tooltip(truth)
+                    task_truth_labels_at(truth, now)
                 )
             },
         );
@@ -879,7 +1039,7 @@ fn refresh_work_ledger(
     }
 
     if projection.entries.is_empty() {
-        let message = if records.is_empty() {
+        let message = if empty_ledger {
             "No recorded work in this session"
         } else {
             "No work matches this filter"
@@ -892,7 +1052,6 @@ fn refresh_work_ledger(
         restore_work_stream_interaction(widgets, focused_control, was_at_bottom, previous_scroll);
         return;
     }
-    let now = crate::events::unix_time_ms();
     for entry in projection.entries {
         let record = entry.record;
         let reconciliation = reconciliations
@@ -980,7 +1139,10 @@ fn refresh_work_ledger(
             crate::work_ledger::WorkReconciliationStatus::Stale => "stale",
             crate::work_ledger::WorkReconciliationStatus::Unverified => "unverified",
         };
-        let axes = truth.map_or_else(|| reconciliation_label.to_string(), task_truth_labels);
+        let axes = truth.map_or_else(
+            || reconciliation_label.to_string(),
+            |truth| task_truth_labels_at(truth, now),
+        );
         let meta = gtk::Button::with_label(&format!(
             "{} · pane {} · {task}{pr}\n{axes} · #{} · {}",
             entry.marker,
@@ -1005,7 +1167,7 @@ fn refresh_work_ledger(
             meta.add_css_class("work-truth-mismatch");
         }
         let truth_tooltip = truth.map_or_else(String::new, |truth| {
-            format!(" · {}", task_truth_tooltip(truth))
+            format!(" · {}", task_truth_labels_at(truth, now))
         });
         meta.set_tooltip_text(Some(&format!(
             "{}: {} · origin {}{truth_tooltip} · Focus originating pane",
@@ -1036,15 +1198,10 @@ fn work_stream_origin_state_label(
     }
 }
 
-fn task_truth_labels(truth: &crate::work_ledger::TaskTruth) -> String {
+fn task_truth_labels_at(truth: &crate::work_ledger::TaskTruth, now: u64) -> String {
     let checked = truth.last_checked_unix_ms.map_or_else(
         || "Never checked".to_string(),
-        |checked| {
-            format!(
-                "Checked {}",
-                crate::work_ledger::format_age(checked, crate::events::unix_time_ms())
-            )
-        },
+        |checked| format!("Checked {}", crate::work_ledger::format_age(checked, now)),
     );
     let mismatch = truth
         .mismatch
@@ -1061,10 +1218,6 @@ fn task_truth_labels(truth: &crate::work_ledger::TaskTruth) -> String {
         reconciliation_state_label(truth.verification),
         truth.verification_source,
     )
-}
-
-fn task_truth_tooltip(truth: &crate::work_ledger::TaskTruth) -> String {
-    task_truth_labels(truth)
 }
 
 fn canonical_task_state_label(state: crate::work_ledger::CanonicalTaskState) -> &'static str {
@@ -1233,10 +1386,9 @@ fn resolve_work_stream_filter_selection(
     options
         .iter()
         .position(|(_, filter)| filter == current)
-        .map_or_else(
-            || (crate::work_ledger::WorkStreamFilter::All, 0),
-            |selected| (current.clone(), selected),
-        )
+        .map_or((crate::work_ledger::WorkStreamFilter::All, 0), |selected| {
+            (current.clone(), selected)
+        })
 }
 
 fn work_stream_control_key(seq: u64, role: WorkStreamControlRole) -> String {
@@ -1313,9 +1465,9 @@ fn configure_work_stream_label(label: &gtk::Label, lines: i32) {
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
 }
 
-fn work_stream_filter_options(
+fn work_stream_filter_options<'a>(
     projection: &crate::work_ledger::WorkStreamProjection,
-    records: &[crate::work_ledger::WorkRecord],
+    records: impl IntoIterator<Item = &'a crate::work_ledger::WorkRecord>,
 ) -> Vec<(String, crate::work_ledger::WorkStreamFilter)> {
     let mut options = vec![
         (
@@ -1356,6 +1508,7 @@ fn work_stream_filter_options(
     options
 }
 
+#[cfg(test)]
 fn work_stream_pane_metadata(
     state: &AppState,
     records: &[crate::work_ledger::WorkRecord],
@@ -1423,16 +1576,15 @@ fn focus_work_record_origin(
     };
     let terminal = {
         let mut st = state.borrow_mut();
-        st.find_tab_mut(revalidated_tab).and_then(|tab| {
-            let terminal = tab
-                .panes
+        let terminal = st.find_tab(revalidated_tab).and_then(|(_, tab)| {
+            tab.panes
                 .leaf(revalidated_pane)
-                .map(|leaf| leaf.terminal.clone());
-            if terminal.is_some() {
-                tab.focused_pane_id = revalidated_pane;
-            }
-            terminal
-        })
+                .map(|leaf| leaf.terminal.clone())
+        });
+        if terminal.is_some() {
+            st.set_focused_pane(revalidated_tab, revalidated_pane);
+        }
+        terminal
     };
     let Some(terminal) = terminal else {
         restore_previous_work_focus(state, tab_list, term_stack, previous);
@@ -1457,12 +1609,13 @@ fn restore_previous_work_focus(
     }
     let terminal = {
         let mut st = state.borrow_mut();
-        st.find_tab_mut(tab_id).and_then(|tab| {
-            tab.panes.leaf(pane_id).map(|leaf| {
-                tab.focused_pane_id = pane_id;
-                leaf.terminal.clone()
-            })
-        })
+        let terminal = st
+            .find_tab(tab_id)
+            .and_then(|(_, tab)| tab.panes.leaf(pane_id).map(|leaf| leaf.terminal.clone()));
+        if terminal.is_some() {
+            st.set_focused_pane(tab_id, pane_id);
+        }
+        terminal
     };
     if let Some(terminal) = terminal {
         terminal.grab_focus();
@@ -1587,10 +1740,6 @@ fn widget_window(widget: &impl IsA<gtk::Widget>) -> Option<adw::ApplicationWindo
     widget
         .root()
         .and_then(|root| root.downcast::<adw::ApplicationWindow>().ok())
-}
-
-fn activate_window_action(widget: &impl IsA<gtk::Widget>, action: crate::keybindings::Action) {
-    crate::keybindings::activate(widget, action);
 }
 
 fn copy_text_to_clipboard(text: &str) {
@@ -2212,6 +2361,68 @@ fn resolve_tab_move_dispatch(
         .map(|entry| (entry.tab_id, entry.target_ws_id))
 }
 
+const TAB_ROW_FORWARDED: &[(&str, &str, crate::keybindings::Action)] = &[
+    (
+        "split-vertical",
+        "Split Vertical",
+        crate::keybindings::Action::SplitVertical,
+    ),
+    (
+        "split-horizontal",
+        "Split Horizontal",
+        crate::keybindings::Action::SplitHorizontal,
+    ),
+    (
+        "send-to-pane",
+        "Send to Pane…",
+        crate::keybindings::Action::SendToPane,
+    ),
+    (
+        "send-last-output-to-pane",
+        "Send Last Output to Pane…",
+        crate::keybindings::Action::SendLastOutputToPane,
+    ),
+    (
+        "copy-last-message",
+        "Copy Last Agent Message",
+        crate::keybindings::Action::CopyLastMessage,
+    ),
+    (
+        "relay-last-message",
+        "Relay Last Message to Pane…",
+        crate::keybindings::Action::RelayLastMessage,
+    ),
+    (
+        "recent-files",
+        "Recent Files…",
+        crate::keybindings::Action::RecentFiles,
+    ),
+];
+
+fn append_tab_row_forwarded_items(menu: &gio::Menu) {
+    for &(id, label, _) in TAB_ROW_FORWARDED {
+        menu.append(Some(label), Some(&format!("{TAB_MENU_ACTION_GROUP}.{id}")));
+    }
+}
+
+fn register_tab_row_forwarded_actions(
+    group: &gio::SimpleActionGroup,
+    focus_clicked_tab: impl Fn() + Clone + 'static,
+    activate: impl Fn(crate::keybindings::Action) + Clone + 'static,
+) {
+    for &(id, _, forwarded) in TAB_ROW_FORWARDED {
+        let action = gio::SimpleAction::new(id, None);
+        let focus_clicked_tab = focus_clicked_tab.clone();
+        let activate = activate.clone();
+        action.connect_activate(move |_, _| {
+            // Pickers, clipboard operations and splits must target the clicked tab.
+            focus_clicked_tab();
+            activate(forwarded);
+        });
+        group.add_action(&action);
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Menu builders keep their GTK dependencies explicit for local event wiring.
 fn show_tab_row_menu(
     row: &gtk::Box,
@@ -2284,22 +2495,7 @@ fn show_tab_row_menu(
     }
 
     let layout = gio::Menu::new();
-    layout.append(Some("Split Vertical"), Some("tab.split-vertical"));
-    layout.append(Some("Split Horizontal"), Some("tab.split-horizontal"));
-    layout.append(Some("Send to Pane…"), Some("tab.send-to-pane"));
-    layout.append(
-        Some("Send Last Output to Pane…"),
-        Some("tab.send-last-output-to-pane"),
-    );
-    layout.append(
-        Some("Copy Last Agent Message"),
-        Some("tab.copy-last-message"),
-    );
-    layout.append(
-        Some("Relay Last Message to Pane…"),
-        Some("tab.relay-last-message"),
-    );
-    layout.append(Some("Recent Files…"), Some("tab.recent-files"));
+    append_tab_row_forwarded_items(&layout);
     layout.append(Some("Copy CWD"), Some("tab.copy-cwd"));
     layout.append(Some("Discover Tasks"), Some("tab.discover"));
     if let Some(offer) = agent_resume.as_ref() {
@@ -2366,100 +2562,18 @@ fn show_tab_row_menu(
     }
     group.add_action(&duplicate_action);
 
-    let split_vertical_action = gio::SimpleAction::new("split-vertical", None);
     {
-        let row = row.clone();
+        let row_for_focus = row.clone();
+        let row_for_action = row.clone();
         let tab_list = tab_list.clone();
         let state = state.clone();
         let term_stack = term_stack.clone();
-        split_vertical_action.connect_activate(move |_, _| {
-            activate_tab_row(&tab_list, &state, &term_stack, tab_id, &row);
-            activate_window_action(&row, crate::keybindings::Action::SplitVertical);
-        });
+        register_tab_row_forwarded_actions(
+            &group,
+            move || activate_tab_row(&tab_list, &state, &term_stack, tab_id, &row_for_focus),
+            move |action| crate::keybindings::activate(&row_for_action, action),
+        );
     }
-    group.add_action(&split_vertical_action);
-
-    let split_horizontal_action = gio::SimpleAction::new("split-horizontal", None);
-    {
-        let row = row.clone();
-        let tab_list = tab_list.clone();
-        let state = state.clone();
-        let term_stack = term_stack.clone();
-        split_horizontal_action.connect_activate(move |_, _| {
-            activate_tab_row(&tab_list, &state, &term_stack, tab_id, &row);
-            activate_window_action(&row, crate::keybindings::Action::SplitHorizontal);
-        });
-    }
-    group.add_action(&split_horizontal_action);
-
-    // Focus the right-clicked tab's pane first, then open the send-to-pane
-    // picker seeded from that pane's selection/clipboard (or recent output).
-    let send_to_pane_action = gio::SimpleAction::new("send-to-pane", None);
-    {
-        let row = row.clone();
-        let tab_list = tab_list.clone();
-        let state = state.clone();
-        let term_stack = term_stack.clone();
-        send_to_pane_action.connect_activate(move |_, _| {
-            activate_tab_row(&tab_list, &state, &term_stack, tab_id, &row);
-            activate_window_action(&row, crate::keybindings::Action::SendToPane);
-        });
-    }
-    group.add_action(&send_to_pane_action);
-
-    let send_last_output_to_pane_action = gio::SimpleAction::new("send-last-output-to-pane", None);
-    {
-        let row = row.clone();
-        let tab_list = tab_list.clone();
-        let state = state.clone();
-        let term_stack = term_stack.clone();
-        send_last_output_to_pane_action.connect_activate(move |_, _| {
-            activate_tab_row(&tab_list, &state, &term_stack, tab_id, &row);
-            activate_window_action(&row, crate::keybindings::Action::SendLastOutputToPane);
-        });
-    }
-    group.add_action(&send_last_output_to_pane_action);
-
-    let copy_last_message_action = gio::SimpleAction::new("copy-last-message", None);
-    {
-        let row = row.clone();
-        let tab_list = tab_list.clone();
-        let state = state.clone();
-        let term_stack = term_stack.clone();
-        copy_last_message_action.connect_activate(move |_, _| {
-            activate_tab_row(&tab_list, &state, &term_stack, tab_id, &row);
-            activate_window_action(&row, crate::keybindings::Action::CopyLastMessage);
-        });
-    }
-    group.add_action(&copy_last_message_action);
-
-    let relay_last_message_action = gio::SimpleAction::new("relay-last-message", None);
-    {
-        let row = row.clone();
-        let tab_list = tab_list.clone();
-        let state = state.clone();
-        let term_stack = term_stack.clone();
-        relay_last_message_action.connect_activate(move |_, _| {
-            activate_tab_row(&tab_list, &state, &term_stack, tab_id, &row);
-            activate_window_action(&row, crate::keybindings::Action::RelayLastMessage);
-        });
-    }
-    group.add_action(&relay_last_message_action);
-
-    // Focus the right-clicked tab first, then open the recent-files picker so it
-    // targets that tab's agents (EXAMPLE-92).
-    let recent_files_action = gio::SimpleAction::new("recent-files", None);
-    {
-        let row = row.clone();
-        let tab_list = tab_list.clone();
-        let state = state.clone();
-        let term_stack = term_stack.clone();
-        recent_files_action.connect_activate(move |_, _| {
-            activate_tab_row(&tab_list, &state, &term_stack, tab_id, &row);
-            activate_window_action(&row, crate::keybindings::Action::RecentFiles);
-        });
-    }
-    group.add_action(&recent_files_action);
 
     let copy_cwd_action = gio::SimpleAction::new("copy-cwd", None);
     {
@@ -3323,7 +3437,7 @@ fn select_agent_pane_target(state: &mut AppState, tab_id: u32, pane_id: u32) -> 
         _ => tab.panes.leaf(pane_id).is_some(),
     };
     if exists {
-        tab.focused_pane_id = pane_id;
+        state.set_focused_pane(tab_id, pane_id);
     }
     exists
 }
@@ -3646,9 +3760,7 @@ fn distinct_agent_badges(names: &[String]) -> Vec<crate::agents::AgentBadge> {
 /// token as a CSS class (`agent-badge-<color_token>`), so the sidebar and web
 /// Monitor render the same identity model. The container is hidden when empty.
 fn refresh_agent_badges(container: &gtk::Box, badges: &[crate::agents::AgentBadge]) {
-    while let Some(child) = container.first_child() {
-        container.remove(&child);
-    }
+    crate::gtk_util::remove_all_children(container);
     if badges.is_empty() {
         container.set_visible(false);
         container.set_tooltip_text(None);
@@ -3824,9 +3936,7 @@ fn refresh_agent_child_rows(
     }
     *handle.last_agent_children.borrow_mut() = Some(snapshot);
 
-    while let Some(child) = handle.agent_children.first_child() {
-        handle.agent_children.remove(&child);
-    }
+    crate::gtk_util::remove_all_children(&handle.agent_children);
 
     handle
         .agent_expand_button
@@ -4472,7 +4582,7 @@ pub fn add_tab_row(
             tracking_box: tracking_box.clone(),
             plan_tasks: Rc::new(RefCell::new(None)),
             discovery_generation: Rc::new(Cell::new(0)),
-            discovery_poll_source: Rc::new(RefCell::new(None)),
+            discovery_subscription: Rc::new(RefCell::new(None)),
             plan_monitor: Rc::new(RefCell::new(None)),
         },
     );
@@ -6115,6 +6225,1099 @@ pub fn refresh_background_section(
 
 #[cfg(test)]
 mod tests {
+    fn work_stream_source_fixture() -> crate::AppState {
+        use crate::work_ledger::*;
+        let mut state = crate::AppState::new();
+        let workspace = state.active_workspace;
+        for (name, task, root) in [
+            ("Alpha", "TASK-A", "/repo-a"),
+            ("Beta", "TASK-B", "/repo-b"),
+        ] {
+            let (tab_id, pane_id) = crate::seed_headless_terminal_tab(
+                &mut state,
+                workspace,
+                name,
+                crate::HeadlessPaneSeed::default(),
+            )
+            .unwrap();
+            state
+                .headless_pane_mut(tab_id, pane_id)
+                .unwrap()
+                .current_task = Some(crate::task_binding::PaneTaskBinding {
+                task_id: task.into(),
+                title: format!("Task {task}"),
+                checkout_root: Some(root.into()),
+                reporting_token: "ctx-11111111111111111111111111111111".into(),
+            });
+            state.work_ledger.test_plan_status(root, task, "todo");
+            let identity = work_stream_runtime_identities(&state)
+                .into_iter()
+                .find(|identity| identity.tab_id == tab_id)
+                .unwrap();
+            let record = state
+                .work_ledger
+                .append(WorkDraft {
+                    kind: WorkKind::AgentStateChanged,
+                    summary: name.into(),
+                    identity,
+                    evidence_source: EvidenceSource::AgentActivity,
+                    authority: WorkAuthority::AgentObservation,
+                    verification: VerificationState::Observed,
+                    dedupe_scope: name.into(),
+                    fingerprint: name.into(),
+                })
+                .unwrap();
+            let retained = state.work_ledger.test_record_mut(record.seq);
+            retained.task_status = Some("todo".into());
+            let reconciliation = state.work_ledger.test_reconciliation_mut(record.seq);
+            reconciliation.status = WorkReconciliationStatus::Pending;
+            reconciliation.source = "plan".into();
+            reconciliation.reason = "Waiting".into();
+            reconciliation.checked_at_unix_ms = Some(1_000);
+        }
+        // Set display timestamps only after appending both records: append's
+        // real retention clock would otherwise prune the first old fixture.
+        for seq in [1, 2] {
+            state.work_ledger.test_record_mut(seq).ts_unix_ms = 1_000;
+        }
+        state.work_ledger.test_restore_health_mut().status = "degraded".into();
+        state.work_ledger.test_restore_health_mut().detail = Some("Initial warning".into());
+        state
+    }
+
+    fn first_source_pane(state: &crate::AppState) -> (u32, u32) {
+        let identity = crate::work_ledger::work_stream_runtime_identities(state).remove(0);
+        (identity.tab_id, identity.pane_id)
+    }
+
+    fn assert_work_stream_source_change(
+        mutate: impl FnOnce(&mut crate::AppState, &mut super::WorkStreamUiState),
+        expected: impl FnOnce(&super::WorkStreamPreparedModel, &super::WorkStreamPreparedModel),
+    ) {
+        let mut state = work_stream_source_fixture();
+        let mut ui = super::WorkStreamUiState::default();
+        let before = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert!(ui.needs_rebuild(before.visible.clone()));
+        let stable = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert!(!ui.needs_rebuild(stable.visible));
+        let sequences = state
+            .work_ledger
+            .iter_records()
+            .map(|record| record.seq)
+            .collect::<Vec<_>>();
+        mutate(&mut state, &mut ui);
+        assert_eq!(
+            state
+                .work_ledger
+                .iter_records()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            sequences,
+            "non-ledger input changes do not append work"
+        );
+        let changed = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        expected(&before, &changed);
+        assert!(ui.needs_rebuild(changed.visible));
+        let repeated = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert!(!ui.needs_rebuild(repeated.visible));
+    }
+
+    #[test]
+    fn work_stream_producer_content_reconciliation_canonical_and_restore_inputs_reach_gate() {
+        use crate::work_ledger::*;
+        type Change = fn(&mut crate::AppState, &mut super::WorkStreamUiState);
+        type Expected = fn(&super::WorkStreamPreparedModel, &super::WorkStreamPreparedModel);
+        let cases: &[(&str, Change, Expected)] = &[
+            (
+                "record summary",
+                |state, _| state.work_ledger.test_record_mut(1).summary = "Changed".into(),
+                |_, after| {
+                    assert_eq!(
+                        after.visible.projection.entries[0].record.summary,
+                        "Changed"
+                    )
+                },
+            ),
+            (
+                "record task identity",
+                |state, _| {
+                    state.work_ledger.test_record_mut(1).identity.task_id = Some("OTHER".into())
+                },
+                |_, after| {
+                    assert_eq!(
+                        after.visible.projection.entries[0]
+                            .record
+                            .identity
+                            .task_id
+                            .as_deref(),
+                        Some("OTHER")
+                    );
+                    assert!(after
+                        .visible
+                        .options
+                        .iter()
+                        .any(|(_, value)| value == &WorkStreamFilter::Task("OTHER".into())));
+                },
+            ),
+            (
+                "record timestamp",
+                |state, _| state.work_ledger.test_record_mut(1).ts_unix_ms = 30_000,
+                |_, after| assert_eq!(after.visible.ages[0], "just now"),
+            ),
+            (
+                "record attention kind",
+                |state, _| {
+                    state.work_ledger.test_record_mut(1).kind = WorkKind::AgentReportedBlocked
+                },
+                |_, after| {
+                    assert_eq!(
+                        after.visible.projection.entries[0].record.kind,
+                        WorkKind::AgentReportedBlocked
+                    )
+                },
+            ),
+            (
+                "reconciliation status",
+                |state, _| {
+                    state.work_ledger.test_reconciliation_mut(1).status =
+                        WorkReconciliationStatus::Stale
+                },
+                |_, after| {
+                    assert_eq!(
+                        after.visible.reconciliations[0].1.status,
+                        WorkReconciliationStatus::Stale
+                    )
+                },
+            ),
+            (
+                "reconciliation source",
+                |state, _| state.work_ledger.test_reconciliation_mut(1).source = "github".into(),
+                |_, after| assert_eq!(after.visible.truths[0].1.verification_source, "github"),
+            ),
+            (
+                "reconciliation reason",
+                |state, _| {
+                    state.work_ledger.test_reconciliation_mut(1).reason = "Changed reason".into()
+                },
+                |_, after| assert_eq!(after.visible.reconciliations[0].1.reason, "Changed reason"),
+            ),
+            (
+                "reconciliation origin",
+                |state, _| {
+                    state.work_ledger.test_reconciliation_mut(1).origin_status = "historical".into()
+                },
+                |_, after| {
+                    assert_eq!(
+                        after.visible.reconciliations[0].1.origin_status,
+                        "historical"
+                    )
+                },
+            ),
+            (
+                "checked timestamp",
+                |state, _| {
+                    state
+                        .work_ledger
+                        .test_reconciliation_mut(1)
+                        .checked_at_unix_ms = Some(30_000)
+                },
+                |_, after| {
+                    assert!(after
+                        .visible
+                        .ages
+                        .iter()
+                        .any(|age| age.contains("Checked just now")))
+                },
+            ),
+            (
+                "canonical plan",
+                |state, _| {
+                    state
+                        .work_ledger
+                        .test_plan_status("/repo-a", "TASK-A", "done")
+                },
+                |_, after| {
+                    assert_eq!(
+                        after.visible.truths[0].1.canonical,
+                        CanonicalTaskState::Done
+                    );
+                    assert_eq!(after.visible.summary.live_open_count, 1);
+                    assert_eq!(after.visible.summary.historical_count, 1);
+                },
+            ),
+            (
+                "restore status",
+                |state, _| state.work_ledger.test_restore_health_mut().status = "healthy".into(),
+                |_, after| assert_eq!(after.visible.restore_health.status, "healthy"),
+            ),
+            (
+                "restore warning",
+                |state, _| {
+                    state.work_ledger.test_restore_health_mut().detail =
+                        Some("Changed warning".into())
+                },
+                |_, after| {
+                    assert_eq!(
+                        after.visible.restore_health.detail.as_deref(),
+                        Some("Changed warning")
+                    )
+                },
+            ),
+        ];
+        for (_name, mutate, expected) in cases {
+            assert_work_stream_source_change(*mutate, *expected);
+        }
+    }
+
+    #[test]
+    fn work_stream_producer_current_identity_order_rebinding_and_options_reach_gate() {
+        use crate::work_ledger::*;
+        assert_work_stream_source_change(
+            |state, _| {
+                let (tab, _) = first_source_pane(state);
+                state.find_tab_mut(tab).unwrap().name = "Renamed".into();
+            },
+            |_, after| {
+                assert_eq!(after.visible.projection.legend[0].tab_name, "Renamed");
+                assert!(after.visible.options[3].0.contains("Renamed"));
+            },
+        );
+        assert_work_stream_source_change(
+            |state, _| {
+                let workspace = state.active_workspace;
+                state
+                    .rename_workspace(workspace, "Renamed workspace")
+                    .unwrap();
+            },
+            |_, after| {
+                assert_eq!(
+                    after.visible.projection.legend[0].workspace_name,
+                    "Renamed workspace"
+                )
+            },
+        );
+        assert_work_stream_source_change(
+            |state, _| {
+                let (tab, pane) = first_source_pane(state);
+                state.headless_pane_mut(tab, pane).unwrap().current_task = None;
+            },
+            |_, after| {
+                assert_eq!(after.visible.projection.legend[0].task_id, None);
+                assert_eq!(
+                    after.visible.summary.items[0].binding,
+                    BindingState::Unbound
+                );
+                assert_eq!(after.visible.summary.items[0].task_id, None);
+            },
+        );
+        assert_work_stream_source_change(
+            |state, _| {
+                let (tab, pane) = first_source_pane(state);
+                state
+                    .headless_pane_mut(tab, pane)
+                    .unwrap()
+                    .current_task
+                    .as_mut()
+                    .unwrap()
+                    .title = "New title".into();
+            },
+            |_, after| {
+                assert_eq!(
+                    after.visible.projection.legend[0].task_title.as_deref(),
+                    Some("New title")
+                )
+            },
+        );
+        assert_work_stream_source_change(
+            |state, _| {
+                let (tab, pane) = first_source_pane(state);
+                state.headless_pane_mut(tab, pane).unwrap().work_origin =
+                    "changed-pane-origin".into();
+            },
+            |before, after| {
+                let historical = after
+                    .visible
+                    .metadata
+                    .iter()
+                    .find(|(origin, _)| origin == &before.projection.legend[0].pane_origin)
+                    .unwrap();
+                assert_eq!(historical.1.origin_state, WorkStreamOriginState::Historical);
+                assert_eq!(
+                    after.visible.options.len(),
+                    before.visible.options.len() + 1
+                );
+                assert!(matches!(
+                    after.visible.options[5].1,
+                    WorkStreamFilter::Pane(_)
+                ));
+                assert_ne!(after.visible.options[5].1, before.visible.options[5].1);
+            },
+        );
+        assert_work_stream_source_change(
+            |state, _| {
+                state
+                    .workspaces
+                    .iter_mut()
+                    .find(|workspace| workspace.id == state.active_workspace)
+                    .unwrap()
+                    .tabs
+                    .reverse()
+            },
+            |before, after| {
+                let origin = &before.projection.legend[0].pane_origin;
+                assert_eq!(
+                    before
+                        .visible
+                        .metadata
+                        .iter()
+                        .find(|(key, _)| key == origin)
+                        .unwrap()
+                        .1
+                        .display_order,
+                    0
+                );
+                assert_eq!(
+                    after
+                        .visible
+                        .metadata
+                        .iter()
+                        .find(|(key, _)| key == origin)
+                        .unwrap()
+                        .1
+                        .display_order,
+                    1
+                );
+                assert_ne!(
+                    after.visible.summary.items[0].pane_origin,
+                    before.visible.summary.items[0].pane_origin
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn work_stream_producer_effective_filter_palette_and_promotion_reach_gate() {
+        use crate::work_ledger::*;
+        assert_work_stream_source_change(
+            |state, ui| {
+                ui.filter = WorkStreamFilter::Pane(
+                    work_stream_runtime_identities(state)[1].pane_origin.clone(),
+                )
+            },
+            |_, after| {
+                assert_eq!(after.visible.projection.entries.len(), 1);
+                assert_eq!(after.visible.projection.entries[0].record.summary, "Beta");
+                assert!(matches!(
+                    after.visible.preferences.filter,
+                    WorkStreamFilter::Pane(_)
+                ));
+            },
+        );
+        assert_work_stream_source_change(
+            |state, _| {
+                let (tab, _) = first_source_pane(state);
+                state.find_tab_mut(tab).unwrap().agent_name = Some("codex".into());
+            },
+            |_, after| {
+                assert_eq!(
+                    after.visible.projection.legend[0].agent_name.as_deref(),
+                    Some("codex")
+                )
+            },
+        );
+        assert_work_stream_source_change(
+            |state, ui| {
+                let origin = work_stream_runtime_identities(state)[0].pane_origin.clone();
+                let mut persisted = serde_json::to_value(&ui.palette).unwrap();
+                persisted["color_slots"][&origin] = serde_json::json!(4);
+                ui.palette = serde_json::from_value(persisted).unwrap();
+            },
+            |_, after| assert_eq!(after.visible.projection.entries[0].color_slot, Some(4)),
+        );
+        let mut state = work_stream_source_fixture();
+        let workspace = state.active_workspace;
+        for name in ["Third", "Fourth", "Fifth", "Overflow"] {
+            crate::seed_headless_terminal_tab(
+                &mut state,
+                workspace,
+                name,
+                crate::HeadlessPaneSeed::default(),
+            )
+            .unwrap();
+        }
+        let mut ui = super::WorkStreamUiState::default();
+        let before = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert_eq!(before.projection.legend[5].color_slot, None);
+        assert!(ui.needs_rebuild(before.visible));
+        assert!(ui.palette.promote(&before.projection.legend[5].pane_origin));
+        let promoted = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert_eq!(promoted.visible.projection.legend[5].color_slot, Some(4));
+        assert_eq!(promoted.visible.projection.legend[4].color_slot, None);
+        assert!(ui.needs_rebuild(promoted.visible));
+        let repeat = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert!(!ui.needs_rebuild(repeat.visible));
+    }
+
+    #[test]
+    fn work_stream_producer_ledger_count_and_sequence_order_reach_gate() {
+        let mut state = work_stream_source_fixture();
+        let mut ui = super::WorkStreamUiState::default();
+        let before = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert_eq!(
+            before
+                .visible
+                .projection
+                .entries
+                .iter()
+                .map(|entry| entry.record.seq)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert!(ui.needs_rebuild(before.visible));
+        // Change the retained chronology itself without appending an event.
+        state.work_ledger.test_record_mut(1).seq = 3;
+        let reordered = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert_eq!(
+            reordered
+                .visible
+                .projection
+                .entries
+                .iter()
+                .map(|entry| entry.record.seq)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(
+            reordered.visible.projection.entries[0].record.summary,
+            "Beta"
+        );
+        assert!(ui.needs_rebuild(reordered.visible));
+        let repeat = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert!(!ui.needs_rebuild(repeat.visible));
+        state.work_ledger.clear_all();
+        let cleared = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert!(cleared.visible.empty_ledger);
+        assert!(cleared.visible.projection.entries.is_empty());
+        assert!(ui.needs_rebuild(cleared.visible));
+        let repeat = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert!(!ui.needs_rebuild(repeat.visible));
+    }
+
+    #[test]
+    fn work_stream_producer_row_and_checked_age_boundaries_each_reach_gate() {
+        for (boundary, expected_age) in [
+            (10_000, "10s ago"),
+            (60_000, "1m ago"),
+            (3_600_000, "1h ago"),
+            (86_400_000, "1d ago"),
+        ] {
+            for checked_age in [false, true] {
+                let mut state = work_stream_source_fixture();
+                // Keep every other displayed clock fixed even while advancing
+                // now. This proves row and checked ages enter the gate separately.
+                for seq in [1, 2] {
+                    state.work_ledger.test_record_mut(seq).ts_unix_ms = 1_000_000_000_000;
+                    state
+                        .work_ledger
+                        .test_reconciliation_mut(seq)
+                        .checked_at_unix_ms = Some(1_000_000_000_000);
+                }
+                if checked_age {
+                    state
+                        .work_ledger
+                        .test_reconciliation_mut(1)
+                        .checked_at_unix_ms = Some(1_000);
+                } else {
+                    state.work_ledger.test_record_mut(1).ts_unix_ms = 1_000;
+                }
+                let mut ui = super::WorkStreamUiState::default();
+                let before =
+                    super::prepare_work_stream_model(&state, &mut ui, 1_000 + boundary - 1);
+                assert!(ui.needs_rebuild(before.visible.clone()));
+                let changed = super::prepare_work_stream_model(&state, &mut ui, 1_000 + boundary);
+                if checked_age {
+                    assert_eq!(changed.visible.ages[0], before.visible.ages[0]);
+                    assert_eq!(changed.visible.ages[1], before.visible.ages[1]);
+                    assert!(changed.visible.ages[2].contains(&format!("Checked {expected_age}")));
+                    assert!(changed.visible.ages[4].contains(&format!("Checked {expected_age}")));
+                } else {
+                    assert_eq!(changed.visible.ages[0], expected_age);
+                    assert_eq!(changed.visible.ages[1..], before.visible.ages[1..]);
+                }
+                assert!(ui.needs_rebuild(changed.visible));
+                let repeat = super::prepare_work_stream_model(&state, &mut ui, 1_000 + boundary);
+                assert!(!ui.needs_rebuild(repeat.visible));
+            }
+        }
+    }
+
+    #[test]
+    fn work_stream_producer_actual_activity_expiry_reaches_gate() {
+        use crate::work_ledger::ExecutionState;
+        use crate::workspace::{AgentActivity, AgentActivityState};
+        for explicit in [true, false] {
+            let mut state = work_stream_source_fixture();
+            let (tab, pane) = first_source_pane(&state);
+            let activity = if explicit {
+                AgentActivity::socket(AgentActivityState::Running, "working", Some("codex".into()))
+            } else {
+                AgentActivity::output_scan(
+                    AgentActivityState::Running,
+                    "working",
+                    Some("codex".into()),
+                )
+            }
+            .unwrap();
+            state
+                .find_tab_mut(tab)
+                .unwrap()
+                .set_pane_agent_activity(pane, Some(activity));
+            let mut ui = super::WorkStreamUiState::default();
+            let before = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+            assert_eq!(
+                before.visible.summary.items[0].execution,
+                ExecutionState::Running
+            );
+            assert_eq!(
+                before.visible.truths[0].1.execution,
+                ExecutionState::Running
+            );
+            assert!(ui.needs_rebuild(before.visible));
+            // Existing windows are 8s explicit/8s output. Sixty seconds is
+            // safely expired without sleeps or a replacement policy clock.
+            let activity = state
+                .find_tab_mut(tab)
+                .unwrap()
+                .pane_agent_activity
+                .get_mut(&pane)
+                .unwrap();
+            activity.updated_at = std::time::Instant::now() - std::time::Duration::from_secs(60);
+            let changed = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+            assert_eq!(
+                changed.visible.summary.items[0].execution,
+                ExecutionState::Unknown
+            );
+            assert_eq!(
+                changed.visible.truths[0].1.execution,
+                ExecutionState::Unknown
+            );
+            assert!(ui.needs_rebuild(changed.visible));
+            let repeat = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+            assert!(!ui.needs_rebuild(repeat.visible));
+            assert_eq!(
+                state
+                    .work_ledger
+                    .iter_records()
+                    .map(|record| record.seq)
+                    .collect::<Vec<_>>(),
+                [1, 2]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires owned Xvfb GTK display; run exact --ignored --test-threads=1"]
+    fn work_stream_producer_actual_process_expiry_reaches_gate_gtk() {
+        use crate::probe::ProbeState;
+        use crate::runtime_probe::{RuntimeProbeSnapshot, RuntimeProbeWorkerFailure, PROBE_TTL_MS};
+        use crate::work_ledger::ExecutionState;
+        let _guard = crate::glib_main_context_test_guard();
+        gtk::init().expect("owned display must initialize GTK");
+        let mut state = work_stream_source_fixture();
+        let (tab, pane) = first_source_pane(&state);
+        let headless = state.headless_panes.remove(&(tab, pane)).unwrap();
+        let pid = i32::try_from(std::process::id()).unwrap();
+        // A real PaneLeaf supplies the production PID descriptors. No terminal
+        // child is spawned and no operator process is probed or changed.
+        *state.find_tab_mut(tab).unwrap().panes =
+            crate::pane::PaneNode::Leaf(crate::pane::PaneLeaf {
+                pane_id: pane,
+                work_origin: headless.work_origin,
+                container: gtk::Box::new(gtk::Orientation::Vertical, 0),
+                terminal: vte::Terminal::new(),
+                shell_pid: Some(pid),
+                was_busy: false,
+                launch_command: None,
+                output_tracker: Rc::new(std::cell::Cell::new(None)),
+                tmux_backing: None,
+                restored_tmux: None,
+                restore_unavailable_reason: None,
+                location_state: headless.location_state,
+                location_generation: 0,
+                process_state: headless.process_state,
+                current_task: headless.current_task,
+                restored_agent_session: None,
+                restored_spawn_kind: None,
+                agent_resume: None,
+                command_marks: Vec::new(),
+                broker: None,
+            });
+        let now = crate::events::unix_time_ms();
+        let tab_pids = state
+            .all_tabs()
+            .map(|tab| (tab.id, tab.panes.collect_pids()))
+            .collect::<Vec<_>>();
+        let mut snapshot = RuntimeProbeSnapshot::worker_failure(
+            now,
+            &tab_pids,
+            &[(tab, pane, pid)],
+            RuntimeProbeWorkerFailure::Cancelled,
+        );
+        snapshot.process_probe = ProbeState::Ok;
+        snapshot.process_error = None;
+        snapshot.process_observed_at_unix_ms = Some(now);
+        snapshot.pane_agents.insert(
+            (tab, pane),
+            crate::agents::AgentStatus {
+                agent_name: Some("codex".into()),
+                session_id: None,
+                running: true,
+            },
+        );
+        state.runtime_probe = Some(snapshot);
+        assert!(crate::runtime_probe::runtime_process_truth_is_fresh(&state));
+        let mut ui = super::WorkStreamUiState::default();
+        let before = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert_eq!(
+            before.visible.summary.items[0].execution,
+            ExecutionState::Running
+        );
+        assert_eq!(
+            before.visible.truths[0].1.execution,
+            ExecutionState::Running
+        );
+        assert!(ui.needs_rebuild(before.visible));
+        let expired = state.runtime_probe.as_mut().unwrap();
+        expired.probed_at_unix_ms = now - PROBE_TTL_MS - 60_000;
+        expired.process_observed_at_unix_ms = Some(expired.probed_at_unix_ms);
+        assert!(!crate::runtime_probe::runtime_process_truth_is_fresh(
+            &state
+        ));
+        let expired = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert_eq!(
+            expired.visible.summary.items[0].execution,
+            ExecutionState::Unknown
+        );
+        assert_eq!(
+            expired.visible.truths[0].1.execution,
+            ExecutionState::Unknown
+        );
+        assert!(ui.needs_rebuild(expired.visible));
+        let repeat = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert!(!ui.needs_rebuild(repeat.visible));
+        assert_eq!(
+            state
+                .work_ledger
+                .iter_records()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
+
+    #[test]
+    fn work_stream_producer_pr_actions_and_source_attributed_mismatch_reach_gate() {
+        use crate::work_ledger::*;
+        let reference = || WorkPullRequestRef {
+            repository: "owner/repo".into(),
+            number: 1,
+            title: "PR".into(),
+            url: "https://github.com/owner/repo/pull/1".into(),
+            state: "open".into(),
+            is_draft: false,
+            review_decision: None,
+            checks: Default::default(),
+        };
+        for input in ["repository", "number", "presence"] {
+            let mut state = work_stream_source_fixture();
+            state.work_ledger.test_record_mut(1).pull_request = Some(reference());
+            let mut ui = super::WorkStreamUiState::default();
+            let before = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+            assert!(ui.needs_rebuild(before.visible));
+            let record = state.work_ledger.test_record_mut(1);
+            match input {
+                "repository" => {
+                    record.pull_request.as_mut().unwrap().repository = "owner/other".into()
+                }
+                "number" => record.pull_request.as_mut().unwrap().number = 2,
+                "presence" => record.pull_request = None,
+                _ => unreachable!(),
+            }
+            let changed = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+            let pr = changed.visible.projection.entries[0]
+                .record
+                .pull_request
+                .as_ref();
+            match input {
+                "repository" => assert_eq!(pr.unwrap().repository, "owner/other"),
+                "number" => assert_eq!(pr.unwrap().number, 2),
+                "presence" => assert!(pr.is_none()),
+                _ => unreachable!(),
+            }
+            assert!(ui.needs_rebuild(changed.visible));
+            let repeat = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+            assert!(!ui.needs_rebuild(repeat.visible));
+            assert_eq!(
+                state
+                    .work_ledger
+                    .iter_records()
+                    .map(|record| record.seq)
+                    .collect::<Vec<_>>(),
+                [1, 2]
+            );
+        }
+        let mut state = work_stream_source_fixture();
+        state.work_ledger.test_record_mut(1).pull_request = Some(reference());
+        let reconciliation = state.work_ledger.test_reconciliation_mut(1);
+        reconciliation.source = "github".into();
+        reconciliation.status = WorkReconciliationStatus::Verified;
+        let mut ui = super::WorkStreamUiState::default();
+        let before = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert_eq!(before.visible.summary.mismatch_count, 1);
+        assert_eq!(
+            before.visible.truths[0].1.mismatch.as_ref().unwrap().source,
+            "github"
+        );
+        assert!(ui.needs_rebuild(before.visible));
+        state
+            .work_ledger
+            .test_plan_status("/repo-a", "TASK-A", "in_progress");
+        let matching = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert_eq!(matching.visible.summary.mismatch_count, 0);
+        assert!(matching.visible.truths[0].1.mismatch.is_none());
+        assert_eq!(
+            matching.visible.truths[0].1.canonical,
+            CanonicalTaskState::InProgress
+        );
+        assert!(ui.needs_rebuild(matching.visible));
+        let repeat = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert!(!ui.needs_rebuild(repeat.visible));
+    }
+
+    #[test]
+    fn work_stream_producer_lazy_restore_and_removed_filter_resolution_reach_gate() {
+        use crate::work_ledger::*;
+        let mut state = work_stream_source_fixture();
+        let mut ui = super::WorkStreamUiState::default();
+        let before = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert!(ui.needs_rebuild(before.visible));
+        let workspace = state.active_workspace;
+        let tab = crate::seed_pending_restore_tab(
+            &mut state,
+            workspace,
+            "Pending",
+            crate::session::SavedPaneNode::Leaf {
+                work_origin: None,
+                cwd: Some("/repo".into()),
+                ssh_command: None,
+                tmux_session: None,
+                tmux_host: None,
+                tmux_identity: None,
+                current_task: None,
+                agent_session: None,
+            },
+            Some("/repo".into()),
+        )
+        .unwrap();
+        let changed = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        let item = changed
+            .visible
+            .projection
+            .legend
+            .iter()
+            .find(|item| item.tab_id == tab)
+            .unwrap();
+        assert_eq!(item.origin_state, WorkStreamOriginState::Lazy);
+        assert_eq!(
+            changed
+                .visible
+                .summary
+                .items
+                .iter()
+                .find(|truth| truth.pane_origin == item.pane_origin)
+                .unwrap()
+                .origin,
+            WorkStreamOriginState::Lazy
+        );
+        assert!(ui.needs_rebuild(changed.visible));
+        let repeat = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert!(!ui.needs_rebuild(repeat.visible));
+        ui.filter = WorkStreamFilter::Task("TASK-A".into());
+        let selected = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert_eq!(selected.visible.projection.entries.len(), 1);
+        assert!(ui.needs_rebuild(selected.visible));
+        // Removing the selected source option causes the existing fallback,
+        // rather than leaving the comparison keyed to an invalid selection.
+        state.work_ledger.test_record_mut(1).identity.task_id = None;
+        let removed = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert_eq!(removed.visible.preferences.filter, WorkStreamFilter::All);
+        assert!(!removed
+            .visible
+            .options
+            .iter()
+            .any(|(_, option)| option == &WorkStreamFilter::Task("TASK-A".into())));
+        assert!(removed.filter_update.is_some());
+        assert!(ui.needs_rebuild(removed.visible));
+        let repeat = super::prepare_work_stream_model(&state, &mut ui, 31_000);
+        assert!(!ui.needs_rebuild(repeat.visible));
+    }
+
+    fn work_stream_visible_fixture() -> super::WorkStreamVisibleState {
+        use crate::work_ledger::*;
+        let mut state = crate::AppState::new();
+        let workspace = state.active_workspace;
+        crate::seed_headless_terminal_tab(
+            &mut state,
+            workspace,
+            "work stream",
+            crate::HeadlessPaneSeed::default(),
+        )
+        .unwrap();
+        let identity = work_stream_runtime_identities(&state).remove(0);
+        state.work_ledger.append(WorkDraft {
+            kind: WorkKind::AgentStateChanged,
+            summary: "Working".into(),
+            identity,
+            evidence_source: EvidenceSource::AgentActivity,
+            authority: WorkAuthority::AgentObservation,
+            verification: VerificationState::Observed,
+            dedupe_scope: "fixture".into(),
+            fingerprint: "working".into(),
+        });
+        let records = state.work_ledger.records();
+        let metadata = work_stream_pane_metadata(&state, &records);
+        let mut preferences = WorkStreamPreferences::default();
+        let projection = project_work_stream(
+            &records,
+            &mut preferences.palette,
+            &preferences.filter,
+            &metadata,
+        );
+        let summary = project_task_truth_summary(&task_truth_inputs(&state, &metadata));
+        super::WorkStreamVisibleState {
+            projection,
+            metadata: metadata.into_iter().collect(),
+            reconciliations: vec![(
+                records[0].seq,
+                state.work_ledger.reconciliation_for(records[0].seq),
+            )],
+            truths: vec![(records[0].seq, summary.items[0].clone())],
+            summary,
+            preferences,
+            options: vec![("Live / open work".into(), WorkStreamFilter::All)],
+            empty_ledger: false,
+            ages: vec!["0s ago".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn work_stream_unchanged_model_skips_rebuild_and_new_panel_resets_cache() {
+        let visible = work_stream_visible_fixture();
+        let mut ui = super::WorkStreamUiState::default();
+        let mut rebuilds = 0;
+        for _ in 0..10 {
+            rebuilds += usize::from(ui.needs_rebuild(visible.clone()));
+        }
+        assert_eq!(rebuilds, 1);
+        // Hiding preserves widgets/cache. Recreating a panel creates a new UI
+        // state and must build once even for the same model.
+        assert!(super::WorkStreamUiState::default().needs_rebuild(visible));
+    }
+
+    #[test]
+    fn work_stream_visible_dependencies_each_invalidate_without_sequence_change() {
+        use crate::work_ledger::*;
+        type Change = fn(&mut super::WorkStreamVisibleState);
+        let changes: &[(&str, Change)] = &[
+            ("summary", |v| {
+                v.projection.entries[0].record.summary.push('!')
+            }),
+            ("record action identity", |v| {
+                v.projection.entries[0].record.identity.tab_id += 1
+            }),
+            ("record pane identity", |v| {
+                v.projection.entries[0].record.identity.pane_id += 1
+            }),
+            ("record stable origin", |v| {
+                v.projection.entries[0]
+                    .record
+                    .identity
+                    .pane_origin
+                    .push('!')
+            }),
+            ("record workspace identity", |v| {
+                v.projection.entries[0].record.identity.workspace_id += 1
+            }),
+            ("record timestamp", |v| {
+                v.projection.entries[0].record.ts_unix_ms += 1
+            }),
+            ("record task", |v| {
+                v.projection.entries[0].record.identity.task_id = Some("other".into())
+            }),
+            ("record kind", |v| {
+                v.projection.entries[0].record.kind = WorkKind::AgentReportedBlocked
+            }),
+            ("entry marker", |v| v.projection.entries[0].marker.push('!')),
+            ("entry color", |v| v.projection.entries[0].color_slot = None),
+            ("legend text", |v| v.projection.legend[0].tab_name.push('!')),
+            ("legend action identity", |v| {
+                v.projection.legend[0].pane_id += 1
+            }),
+            ("legend workspace label", |v| {
+                v.projection.legend[0].workspace_name.push('!')
+            }),
+            ("legend marker", |v| v.projection.legend[0].marker.push('!')),
+            ("legend color/actions", |v| {
+                v.projection.legend[0].color_slot = None
+            }),
+            ("legend pane origin", |v| {
+                v.projection.legend[0].pane_origin.push('!')
+            }),
+            ("legend agent", |v| {
+                v.projection.legend[0].agent_name = Some("codex".into())
+            }),
+            ("legend task", |v| {
+                v.projection.legend[0].task_id = Some("TASK-A".into())
+            }),
+            ("legend task title", |v| {
+                v.projection.legend[0].task_title = Some("Task A".into())
+            }),
+            ("legend restore state", |v| {
+                v.projection.legend[0].origin_state = WorkStreamOriginState::Lazy
+            }),
+            ("runtime identity", |v| {
+                v.metadata[0].1.identity.as_mut().unwrap().pane_id += 1
+            }),
+            ("agent label", |v| {
+                v.metadata[0].1.agent_name = Some("codex".into())
+            }),
+            ("restore/lazy origin", |v| {
+                v.metadata[0].1.origin_state = WorkStreamOriginState::Lazy
+            }),
+            ("reconciliation status", |v| {
+                v.reconciliations[0].1.status = WorkReconciliationStatus::Stale
+            }),
+            ("reconciliation reason", |v| {
+                v.reconciliations[0].1.reason.push('!')
+            }),
+            ("reconciliation source", |v| {
+                v.reconciliations[0].1.source.push('!')
+            }),
+            ("reconciliation origin", |v| {
+                v.reconciliations[0].1.origin_status.push('!')
+            }),
+            ("canonical truth", |v| {
+                v.truths[0].1.canonical = CanonicalTaskState::Done
+            }),
+            ("binding truth", |v| {
+                v.truths[0].1.binding = BindingState::Bound
+            }),
+            ("process freshness", |v| {
+                v.truths[0].1.execution = ExecutionState::Running
+            }),
+            ("truth origin", |v| {
+                v.truths[0].1.origin = WorkStreamOriginState::Historical
+            }),
+            ("verification source", |v| {
+                v.truths[0].1.verification_source.push('!')
+            }),
+            ("verification state", |v| {
+                v.truths[0].1.verification = WorkReconciliationStatus::Stale
+            }),
+            ("mismatch", |v| {
+                v.truths[0].1.mismatch = Some(TruthMismatch {
+                    source: "github".into(),
+                    detail: "open PR for closed task".into(),
+                    current_value: Some("open".into()),
+                })
+            }),
+            ("last checked", |v| {
+                v.truths[0].1.last_checked_unix_ms = Some(1)
+            }),
+            ("truth counts", |v| v.summary.live_open_count += 1),
+            ("historical count", |v| v.summary.historical_count += 1),
+            ("mismatch count", |v| v.summary.mismatch_count += 1),
+            ("legend truth", |v| {
+                v.summary.items[0].execution = ExecutionState::Running
+            }),
+            ("restore health", |v| {
+                v.restore_health.status = "degraded".into()
+            }),
+            ("restore detail", |v| {
+                v.restore_health.detail = Some("partial".into())
+            }),
+            ("filter", |v| {
+                v.preferences.filter = WorkStreamFilter::History
+            }),
+            ("palette", |v| {
+                v.preferences.palette.observe_origins(["new-origin"])
+            }),
+            ("filter options", |v| v.options[0].0.push('!')),
+            ("empty message", |v| v.empty_ledger = true),
+            ("relative age", |v| v.ages[0] = "1m ago".into()),
+        ];
+        let baseline = work_stream_visible_fixture();
+        for (name, change) in changes {
+            let mut ui = super::WorkStreamUiState::default();
+            assert!(ui.needs_rebuild(baseline.clone()));
+            let mut changed = baseline.clone();
+            change(&mut changed);
+            assert_eq!(
+                changed.projection.entries[0].record.seq,
+                baseline.projection.entries[0].record.seq
+            );
+            assert!(ui.needs_rebuild(changed.clone()), "{name}");
+            assert!(!ui.needs_rebuild(changed), "{name} stable after rebuild");
+        }
+    }
+
+    #[test]
+    fn work_stream_checked_age_changes_only_when_display_changes() {
+        let mut truth = work_stream_visible_fixture().summary.items.remove(0);
+        truth.last_checked_unix_ms = Some(1_000);
+        assert_eq!(
+            super::task_truth_labels_at(&truth, 61_000),
+            super::task_truth_labels_at(&truth, 61_999)
+        );
+        assert_ne!(
+            super::task_truth_labels_at(&truth, 60_999),
+            super::task_truth_labels_at(&truth, 61_000)
+        );
+    }
+
+    #[test]
+    fn work_stream_pr_action_repository_and_number_each_invalidate() {
+        use crate::work_ledger::WorkPullRequestRef;
+        let mut baseline = work_stream_visible_fixture();
+        baseline.projection.entries[0].record.pull_request = Some(WorkPullRequestRef {
+            repository: "owner/repo".into(),
+            number: 1,
+            title: "PR".into(),
+            url: "https://github.com/owner/repo/pull/1".into(),
+            state: "open".into(),
+            is_draft: false,
+            review_decision: None,
+            checks: Default::default(),
+        });
+        for change_repository in [true, false] {
+            let mut ui = super::WorkStreamUiState::default();
+            assert!(ui.needs_rebuild(baseline.clone()));
+            let mut changed = baseline.clone();
+            let pr = changed.projection.entries[0]
+                .record
+                .pull_request
+                .as_mut()
+                .unwrap();
+            if change_repository {
+                pr.repository = "owner/other".into();
+            } else {
+                pr.number = 2;
+            }
+            assert!(ui.needs_rebuild(changed));
+        }
+    }
+
     use super::{
         agent_children_visible, background_session_rows, clear_plan_monitor_slot,
         compact_visibility_override, defer_context_menu_cleanup, defer_user_tab_close,
@@ -6122,13 +7325,13 @@ mod tests {
         format_tab_agents_tooltip, next_tab_after_close,
         register_worktree_detach_after_confirmation, resolve_tab_move_dispatch,
         resolve_work_stream_filter_selection, runtime_probe_sidebar_ui, select_agent_pane_target,
-        sidebar_width_for_mode, tab_alert_binding, tab_indicator_state, tab_matches_query,
-        tab_move_menu_entries, tab_status_badge_text, work_stream_control_key,
-        work_stream_is_at_bottom, work_stream_legend_actions, work_stream_legend_text,
-        work_stream_legend_tooltip, work_stream_pane_metadata, work_stream_scroll_target,
-        workspace_header_meta_snapshot, PlanMonitorState, SidebarViewModel, TabIndicatorState,
-        WorkStreamControlRole, WorkStreamLegendActions, WorkStreamRestoreStep,
-        TAB_MENU_ACTION_GROUP, WORK_STREAM_RESTORE_ORDER,
+        sidebar_width_for_mode, sidebar_width_for_mode_at_scale, tab_alert_binding,
+        tab_indicator_state, tab_matches_query, tab_move_menu_entries, tab_status_badge_text,
+        work_stream_control_key, work_stream_is_at_bottom, work_stream_legend_actions,
+        work_stream_legend_text, work_stream_legend_tooltip, work_stream_pane_metadata,
+        work_stream_scroll_target, workspace_header_meta_snapshot, PlanMonitorState,
+        SidebarViewModel, TabIndicatorState, WorkStreamControlRole, WorkStreamLegendActions,
+        WorkStreamRestoreStep, TAB_MENU_ACTION_GROUP, WORK_STREAM_RESTORE_ORDER,
     };
     use crate::pane::PaneNode;
     use crate::workspace::{TabKind, TabPrimaryState};
@@ -6146,6 +7349,9 @@ mod tests {
     fn compact_sidebar_uses_minimal_width() {
         assert_eq!(sidebar_width_for_mode(false), 220);
         assert_eq!(sidebar_width_for_mode(true), 64);
+        assert_eq!(sidebar_width_for_mode_at_scale(false, 1.25), 275);
+        assert_eq!(sidebar_width_for_mode_at_scale(false, 0.8), 220);
+        assert_eq!(sidebar_width_for_mode_at_scale(true, 1.5), 64);
     }
 
     fn dummy_terminal_tab(id: u32, name: &str) -> Tab {
@@ -6850,6 +8056,76 @@ mod tests {
         assert_eq!(entries[0].action_name, "move-to-1");
         assert_eq!(entries[0].detailed_action_name, "tab.move-to-1");
         assert_eq!(entries[1].detailed_action_name, "tab.move-to-3");
+    }
+
+    #[test]
+    fn tab_row_forwarded_menu_preserves_order_labels_and_action_ids() {
+        let menu = gio::Menu::new();
+        super::append_tab_row_forwarded_items(&menu);
+        let expected = [
+            ("Split Vertical", "tab.split-vertical"),
+            ("Split Horizontal", "tab.split-horizontal"),
+            ("Send to Pane…", "tab.send-to-pane"),
+            ("Send Last Output to Pane…", "tab.send-last-output-to-pane"),
+            ("Copy Last Agent Message", "tab.copy-last-message"),
+            ("Relay Last Message to Pane…", "tab.relay-last-message"),
+            ("Recent Files…", "tab.recent-files"),
+        ];
+        assert_eq!(menu.n_items(), expected.len() as i32);
+        for (index, (label, action)) in expected.into_iter().enumerate() {
+            assert_eq!(
+                menu.item_attribute_value(index as i32, "label", None)
+                    .and_then(|value| value.get::<String>()),
+                Some(label.to_string())
+            );
+            assert_eq!(
+                menu.item_attribute_value(index as i32, "action", None)
+                    .and_then(|value| value.get::<String>()),
+                Some(action.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn tab_row_forwarded_registered_callbacks_focus_clicked_tab_before_activation() {
+        use crate::keybindings::Action;
+        let group = gio::SimpleActionGroup::new();
+        let active_tab = Rc::new(std::cell::Cell::new(99));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let active_for_focus = active_tab.clone();
+        let events_for_focus = events.clone();
+        let active_for_action = active_tab.clone();
+        let events_for_action = events.clone();
+        super::register_tab_row_forwarded_actions(
+            &group,
+            move || {
+                active_for_focus.set(7);
+                events_for_focus.borrow_mut().push((7, None));
+            },
+            move |action| {
+                events_for_action
+                    .borrow_mut()
+                    .push((active_for_action.get(), Some(action)));
+            },
+        );
+        let expected = [
+            ("split-vertical", Action::SplitVertical),
+            ("split-horizontal", Action::SplitHorizontal),
+            ("send-to-pane", Action::SendToPane),
+            ("send-last-output-to-pane", Action::SendLastOutputToPane),
+            ("copy-last-message", Action::CopyLastMessage),
+            ("relay-last-message", Action::RelayLastMessage),
+            ("recent-files", Action::RecentFiles),
+        ];
+        assert_eq!(group.list_actions().len(), expected.len());
+        for (id, action) in expected {
+            assert!(group.has_action(id));
+            assert!(group.is_action_enabled(id));
+            active_tab.set(99);
+            events.borrow_mut().clear();
+            group.activate_action(id, None);
+            assert_eq!(*events.borrow(), vec![(7, None), (7, Some(action))]);
+        }
     }
 
     #[test]

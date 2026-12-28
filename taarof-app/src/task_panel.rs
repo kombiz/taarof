@@ -194,6 +194,36 @@ fn register_pull_request_fetch<K: Clone + Eq + Hash>(
     false
 }
 
+fn pull_request_fetch_is_due(
+    reason: PullRequestFetchReason,
+    now: u64,
+    fetched_at: u64,
+    ttl: u64,
+) -> bool {
+    reason == PullRequestFetchReason::ExplicitDiscovery || now.saturating_sub(fetched_at) >= ttl
+}
+
+/// Release ownership for every outcome, including worker failure. A queued
+/// explicit refresh consumes the old result and requests exactly one new fetch.
+/// Cache, feedback, and failure-backoff policies remain with each PR driver.
+fn finish_pull_request_fetch<K: Eq + Hash, T>(
+    inflight: &mut HashSet<K>,
+    refresh_after_inflight: &mut HashSet<K>,
+    key: &K,
+    result: T,
+) -> Option<T> {
+    inflight.remove(key);
+    if refresh_after_inflight.remove(key) {
+        None
+    } else {
+        Some(result)
+    }
+}
+
+fn pull_request_fetch_context_matches<K: Eq>(key: &K, active_key: Option<&K>) -> bool {
+    active_key == Some(key)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PullRequestDiscoveryFeedback {
     Success(String),
@@ -1514,20 +1544,18 @@ impl TaskPanel {
                 }
             }
             if let Some(current) = next.current_task.as_mut() {
+                let not_listed = if current.resolved {
+                    crate::work_ledger::CanonicalTaskState::Unknown
+                } else {
+                    crate::work_ledger::CanonicalTaskState::Absent
+                };
                 let canonical = next
                     .tasks
                     .iter()
                     .find(|task| task.id == current.id)
-                    .map_or_else(
-                        || {
-                            if current.resolved {
-                                crate::work_ledger::CanonicalTaskState::Unknown
-                            } else {
-                                crate::work_ledger::CanonicalTaskState::Absent
-                            }
-                        },
-                        |task| crate::work_ledger::CanonicalTaskState::from_status(&task.status),
-                    );
+                    .map_or(not_listed, |task| {
+                        crate::work_ledger::CanonicalTaskState::from_status(&task.status)
+                    });
                 current.truth = crate::work_ledger::task_truth_for_pane_task_with(
                     &st,
                     &metadata,
@@ -1580,9 +1608,7 @@ impl TaskPanel {
             self.current_task_card.set_visible(false);
         }
 
-        while let Some(child) = self.list.first_child() {
-            self.list.remove(&child);
-        }
+        crate::gtk_util::remove_all_children(&self.list);
         if let Some(header) = next.parallelization_header.as_deref() {
             self.list.append(&build_parallelization_header_row(header));
         }
@@ -1598,9 +1624,7 @@ impl TaskPanel {
         }
         self.empty.set_visible(next.tasks.is_empty());
 
-        while let Some(child) = self.actions.first_child() {
-            self.actions.remove(&child);
-        }
+        crate::gtk_util::remove_all_children(&self.actions);
         populate_action_buttons(
             self,
             state,
@@ -1633,9 +1657,7 @@ impl TaskPanel {
             format!("{count} agent panes · live observational state")
         };
         self.agents_summary.set_text(&summary);
-        while let Some(child) = self.agents_list.first_child() {
-            self.agents_list.remove(&child);
-        }
+        crate::gtk_util::remove_all_children(&self.agents_list);
         for card in &cards {
             self.agents_list
                 .append(&build_agent_activity_row(card, state, tab_list, term_stack));
@@ -2267,9 +2289,12 @@ impl TaskPanel {
         let now = now_ms();
         if reason == PullRequestFetchReason::Passive {
             if let Some(entry) = self.remote_pull_request_cache.borrow().get(&key) {
-                if now.saturating_sub(entry.fetched_at_ms)
-                    < remote_pull_request_identity_ttl_ms(entry.failure_streak)
-                {
+                if !pull_request_fetch_is_due(
+                    reason,
+                    now,
+                    entry.fetched_at_ms,
+                    remote_pull_request_identity_ttl_ms(entry.failure_streak),
+                ) {
                     return;
                 }
             }
@@ -2302,12 +2327,15 @@ impl TaskPanel {
                 RemoteGitIdentityError::Transport,
             ));
 
-            if panel
-                .remote_pull_request_refresh_after_inflight
-                .borrow_mut()
-                .remove(&key)
-            {
-                panel.remote_pull_request_inflight.borrow_mut().remove(&key);
+            let outcome = finish_pull_request_fetch(
+                &mut panel.remote_pull_request_inflight.borrow_mut(),
+                &mut panel
+                    .remote_pull_request_refresh_after_inflight
+                    .borrow_mut(),
+                &key,
+                outcome,
+            );
+            let Some(outcome) = outcome else {
                 panel.ensure_remote_pull_request_identity(
                     &state,
                     &tab_list,
@@ -2318,7 +2346,7 @@ impl TaskPanel {
                 );
                 panel.refresh(&state, &tab_list, &term_stack, &window);
                 return;
-            }
+            };
 
             let (previous_streak, previous_error) = panel
                 .remote_pull_request_cache
@@ -2354,10 +2382,8 @@ impl TaskPanel {
                     failure_streak,
                 },
             );
-            panel.remote_pull_request_inflight.borrow_mut().remove(&key);
-            let still_active = remote_task_target(&state)
-                .as_ref()
-                .is_some_and(|target| remote_cache_key(target) == key);
+            let active_key = remote_task_target(&state).as_ref().map(remote_cache_key);
+            let still_active = pull_request_fetch_context_matches(&key, active_key.as_ref());
             if !still_active {
                 panel
                     .remote_pull_request_feedback_pending
@@ -2381,7 +2407,12 @@ impl TaskPanel {
         let now = now_ms();
         if reason == PullRequestFetchReason::Passive {
             if let Some(entry) = self.pull_request_cache.borrow().get(&key) {
-                if now.saturating_sub(entry.fetched_at_ms) < PULL_REQUESTS_TTL_MS {
+                if !pull_request_fetch_is_due(
+                    reason,
+                    now,
+                    entry.fetched_at_ms,
+                    PULL_REQUESTS_TTL_MS,
+                ) {
                     return;
                 }
             }
@@ -2431,12 +2462,13 @@ impl TaskPanel {
                 )
             });
 
-            if panel
-                .pull_request_refresh_after_inflight
-                .borrow_mut()
-                .remove(&key)
-            {
-                panel.pull_request_inflight.borrow_mut().remove(&key);
+            let completion = finish_pull_request_fetch(
+                &mut panel.pull_request_inflight.borrow_mut(),
+                &mut panel.pull_request_refresh_after_inflight.borrow_mut(),
+                &key,
+                (result, verified_bound_task),
+            );
+            let Some((result, verified_bound_task)) = completion else {
                 panel.ensure_pull_request_fetch(
                     &state,
                     &tab_list,
@@ -2446,7 +2478,7 @@ impl TaskPanel {
                     PullRequestFetchReason::ExplicitDiscovery,
                 );
                 return;
-            }
+            };
             let verified_for_ledger = result.as_ref().ok().cloned();
 
             let active_key = panel
@@ -2459,7 +2491,7 @@ impl TaskPanel {
                 .pull_request_feedback_pending
                 .borrow_mut()
                 .remove(&key)
-                && active_key.as_ref() == Some(&key)
+                && pull_request_fetch_context_matches(&key, active_key.as_ref())
             {
                 match pull_request_discovery_feedback(&result) {
                     PullRequestDiscoveryFeedback::Success(message) => crate::show_toast(&message),
@@ -2505,7 +2537,6 @@ impl TaskPanel {
                     data,
                 );
             }
-            panel.pull_request_inflight.borrow_mut().remove(&key);
             panel.refresh(&state, &tab_list, &term_stack, &window);
         });
     }
@@ -3448,12 +3479,8 @@ fn local_head_revision(checkout_root: &Path) -> Option<String> {
 }
 
 fn local_head_revision_command(checkout_root: &Path) -> Command {
-    let mut command = Command::new("git");
-    command
-        .current_dir(checkout_root)
-        .arg("--no-optional-locks")
-        .args(["rev-parse", "HEAD"]);
-    crate::child_env::prepare_child_command(&mut command, &[]);
+    let mut command = crate::git::command(checkout_root);
+    command.args(["rev-parse", "HEAD"]);
     command
 }
 
@@ -4694,20 +4721,45 @@ pub(crate) fn open_external_url(url: &str) {
     crate::browser::open_url(url);
 }
 
+pub(crate) fn local_gh_command(program: &str, args: &[String]) -> Command {
+    let mut command = crate::child_process::command(program);
+    command.args(args);
+    command
+}
+
+// PR summaries/checks are bounded by the query's row limit. Allow ample JSON
+// headroom while bounding both captured streams and network/pipe completion.
+const LOCAL_GH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const LOCAL_GH_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+
 fn run_local_gh_command(argv: &[String]) -> Result<String, String> {
     let Some(program) = argv.first().filter(|program| program.as_str() == "gh") else {
         return Err("GitHub CLI command was not safe to run locally".to_string());
     };
-    let output = Command::new(program)
-        .args(&argv[1..])
-        .output()
-        .map_err(|_| "GitHub CLI is unavailable on the controlling host".to_string())?;
-    if !output.status.success() {
-        return Err(classify_local_gh_failure(&String::from_utf8_lossy(
-            &output.stderr,
-        )));
+    run_local_gh_query(
+        local_gh_command(program, &argv[1..]),
+        LOCAL_GH_TIMEOUT,
+        LOCAL_GH_OUTPUT_LIMIT,
+    )
+}
+
+fn run_local_gh_query(
+    command: Command,
+    timeout: std::time::Duration,
+    limit: usize,
+) -> Result<String, String> {
+    let output = crate::tmux_process::run_command(command, timeout, limit);
+    if output.spawn_error.is_some() {
+        return Err("GitHub CLI is unavailable on the controlling host".to_string());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    if output.error.is_some() || output.status.is_none() {
+        // Shared-runner diagnostics may contain OS details; retain no raw text.
+        return Err("GitHub pull-request query failed on the controlling host".to_string());
+    }
+    if !output.status.is_some_and(|status| status.success()) {
+        return Err(classify_local_gh_failure(&output.stderr));
+    }
+    Ok(output.stdout)
 }
 
 fn classify_local_gh_failure(stderr: &str) -> String {
@@ -5320,6 +5372,7 @@ mod tests {
             pane_pids: std::collections::BTreeMap::new(),
             pane_process_states: HashMap::new(),
             pane_exact_agents: std::collections::HashMap::new(),
+            pane_agent_generations: Default::default(),
             pane_agents: HashMap::from([(
                 (tab_id, pane_id),
                 crate::agents::AgentStatus {
@@ -5376,6 +5429,7 @@ mod tests {
             pane_pids: std::collections::BTreeMap::new(),
             pane_process_states: HashMap::new(),
             pane_exact_agents: std::collections::HashMap::new(),
+            pane_agent_generations: Default::default(),
             pane_agents: HashMap::from([(
                 (tab_id, pane_id),
                 crate::agents::AgentStatus {
@@ -5879,6 +5933,320 @@ mod tests {
                 "Tasks discovered; no pull requests found for this branch".into()
             )
         );
+    }
+
+    #[test]
+    fn local_gh_timeout_settles_error_and_allows_queued_and_later_retry() {
+        let key = PullRequestKey::new(PathBuf::from("/repo"), "owner/repo", "owner", "work");
+        let mut inflight = HashSet::new();
+        let mut queued = HashSet::new();
+        assert!(register_pull_request_fetch(
+            &mut inflight,
+            &mut queued,
+            &key,
+            super::PullRequestFetchReason::Passive,
+        ));
+        assert!(!register_pull_request_fetch(
+            &mut inflight,
+            &mut queued,
+            &key,
+            super::PullRequestFetchReason::ExplicitDiscovery,
+        ));
+        let mut command = super::local_gh_command("/bin/sh", &[]);
+        command.args(["-c", "exec sleep 10"]);
+        let started = std::time::Instant::now();
+        let error = super::run_local_gh_query(command, std::time::Duration::from_millis(50), 1024)
+            .unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(
+            error,
+            "GitHub pull-request query failed on the controlling host"
+        );
+        // Use the same completion transition as both production futures. The
+        // timed-out pre-click result must be discarded before the queued fetch.
+        let completion = super::finish_pull_request_fetch(
+            &mut inflight,
+            &mut queued,
+            &key,
+            Err::<BranchPullRequestsData, _>(error.clone()),
+        );
+        assert!(completion.is_none());
+        assert!(!inflight.contains(&key));
+        assert!(!queued.contains(&key));
+        assert!(register_pull_request_fetch(
+            &mut inflight,
+            &mut queued,
+            &key,
+            super::PullRequestFetchReason::ExplicitDiscovery,
+        ));
+        let mut cache = HashMap::new();
+        let result = super::finish_pull_request_fetch(&mut inflight, &mut queued, &key, Err(error))
+            .expect("the follow-up failure settles instead of rerunning forever");
+        record_pull_request_fetch(&mut cache, key.clone(), result, 10, 20);
+        assert!(cache[&key].error.is_some());
+        assert!(!inflight.contains(&key));
+        assert!(register_pull_request_fetch(
+            &mut inflight,
+            &mut queued,
+            &key,
+            super::PullRequestFetchReason::ExplicitDiscovery,
+        ));
+    }
+
+    #[test]
+    fn shared_pr_completion_success_and_worker_failure_release_both_key_families() {
+        fn exercise<K: Clone + Eq + std::hash::Hash>(key: K) {
+            let mut inflight = HashSet::new();
+            let mut queued = HashSet::new();
+            for result in [Ok("success"), Err("worker did not complete")] {
+                assert!(register_pull_request_fetch(
+                    &mut inflight,
+                    &mut queued,
+                    &key,
+                    super::PullRequestFetchReason::Passive,
+                ));
+                assert_eq!(
+                    super::finish_pull_request_fetch(&mut inflight, &mut queued, &key, result),
+                    Some(result),
+                );
+                assert!(inflight.is_empty());
+                assert!(queued.is_empty());
+            }
+        }
+        exercise(PullRequestKey::new(
+            PathBuf::from("/repo"),
+            "owner/repo",
+            "owner",
+            "work",
+        ));
+        exercise((
+            vec!["ssh".to_string(), "dev-a.ts".to_string()],
+            "/repo".to_string(),
+        ));
+    }
+
+    #[test]
+    fn shared_pr_completion_coalesces_explicit_refresh_and_discards_old_result() {
+        fn exercise<K: Clone + Eq + std::hash::Hash>(key: K) {
+            let mut inflight = HashSet::new();
+            let mut queued = HashSet::new();
+            for old_result in [Ok("old success"), Err("old failure")] {
+                assert!(register_pull_request_fetch(
+                    &mut inflight,
+                    &mut queued,
+                    &key,
+                    super::PullRequestFetchReason::Passive,
+                ));
+                // Multiple operator requests during the same asynchronous flight
+                // collapse to one follow-up, including after a failed old request.
+                for _ in 0..3 {
+                    assert!(!register_pull_request_fetch(
+                        &mut inflight,
+                        &mut queued,
+                        &key,
+                        super::PullRequestFetchReason::ExplicitDiscovery,
+                    ));
+                }
+                assert_eq!(queued.len(), 1);
+                assert_eq!(
+                    super::finish_pull_request_fetch(&mut inflight, &mut queued, &key, old_result,),
+                    None
+                );
+                assert!(inflight.is_empty());
+                assert!(queued.is_empty());
+                assert!(register_pull_request_fetch(
+                    &mut inflight,
+                    &mut queued,
+                    &key,
+                    super::PullRequestFetchReason::ExplicitDiscovery,
+                ));
+                assert_eq!(
+                    super::finish_pull_request_fetch(
+                        &mut inflight,
+                        &mut queued,
+                        &key,
+                        Ok::<_, &str>("post-click success"),
+                    ),
+                    Some(Ok("post-click success"))
+                );
+                assert!(inflight.is_empty());
+                assert!(queued.is_empty());
+            }
+        }
+        exercise(PullRequestKey::new(
+            PathBuf::from("/repo"),
+            "owner/repo",
+            "owner",
+            "work",
+        ));
+        exercise((
+            vec!["ssh".to_string(), "dev-a.ts".to_string()],
+            "/repo".to_string(),
+        ));
+    }
+
+    #[test]
+    fn shared_pr_completion_stale_context_releases_only_original_ownership() {
+        fn exercise<K: Clone + Eq + std::hash::Hash>(old: K, active: K) {
+            let mut inflight = HashSet::new();
+            let mut queued = HashSet::new();
+            for key in [&old, &active] {
+                assert!(register_pull_request_fetch(
+                    &mut inflight,
+                    &mut queued,
+                    key,
+                    super::PullRequestFetchReason::Passive,
+                ));
+            }
+            assert_eq!(
+                super::finish_pull_request_fetch(
+                    &mut inflight,
+                    &mut queued,
+                    &old,
+                    Ok::<_, &str>("old success"),
+                ),
+                Some(Ok("old success"))
+            );
+            assert!(!super::pull_request_fetch_context_matches(
+                &old,
+                Some(&active)
+            ));
+            assert!(!super::pull_request_fetch_context_matches(&old, None));
+            assert!(!inflight.contains(&old));
+            assert!(inflight.contains(&active));
+            assert_eq!(
+                super::finish_pull_request_fetch(
+                    &mut inflight,
+                    &mut queued,
+                    &active,
+                    Ok::<_, &str>("current success"),
+                ),
+                Some(Ok("current success"))
+            );
+            assert!(super::pull_request_fetch_context_matches(
+                &active,
+                Some(&active)
+            ));
+            assert!(inflight.is_empty());
+        }
+        exercise(
+            PullRequestKey::new(PathBuf::from("/old"), "owner/repo", "owner", "old"),
+            PullRequestKey::new(PathBuf::from("/active"), "owner/repo", "owner", "active"),
+        );
+        exercise(
+            (
+                vec!["ssh".to_string(), "dev-a.ts".to_string()],
+                "/repo".to_string(),
+            ),
+            (
+                vec!["ssh".to_string(), "dev-b.ts".to_string()],
+                "/repo".to_string(),
+            ),
+        );
+    }
+
+    #[test]
+    fn remote_pr_failure_completion_preserves_backoff_and_later_retry() {
+        let key = (
+            vec!["ssh".to_string(), "dev-a.ts".to_string()],
+            "/repo".to_string(),
+        );
+        let mut inflight = HashSet::new();
+        let mut queued = HashSet::new();
+        let passive = super::PullRequestFetchReason::Passive;
+        let explicit = super::PullRequestFetchReason::ExplicitDiscovery;
+        assert!(register_pull_request_fetch(
+            &mut inflight,
+            &mut queued,
+            &key,
+            passive
+        ));
+        let outcome = super::finish_pull_request_fetch(
+            &mut inflight,
+            &mut queued,
+            &key,
+            RemoteGitIdentityOutcome::Error(RemoteGitIdentityError::Transport),
+        )
+        .expect("worker failure must settle");
+        let streak = next_remote_git_failure_streak(1, &outcome);
+        assert_eq!(streak, 2);
+        assert!(inflight.is_empty());
+        let fetched_at = 100;
+        let ttl = remote_pull_request_identity_ttl_ms(streak);
+        assert!(!super::pull_request_fetch_is_due(
+            passive,
+            fetched_at + ttl - 1,
+            fetched_at,
+            ttl
+        ));
+        assert!(super::pull_request_fetch_is_due(
+            explicit, fetched_at, fetched_at, ttl
+        ));
+        assert!(super::pull_request_fetch_is_due(
+            passive,
+            fetched_at + ttl,
+            fetched_at,
+            ttl
+        ));
+        assert!(register_pull_request_fetch(
+            &mut inflight,
+            &mut queued,
+            &key,
+            passive
+        ));
+        let outcome = super::finish_pull_request_fetch(
+            &mut inflight,
+            &mut queued,
+            &key,
+            RemoteGitIdentityOutcome::NoRepository,
+        )
+        .expect("later successful command must settle");
+        assert_eq!(next_remote_git_failure_streak(streak, &outcome), 0);
+        assert!(inflight.is_empty());
+        assert!(queued.is_empty());
+    }
+
+    #[test]
+    fn local_gh_oversized_output_is_rejected_and_retryable() {
+        let mut command = super::local_gh_command("/bin/sh", &[]);
+        command.args([
+            "-c",
+            "i=0; while [ $i -lt 4096 ]; do printf '0123456789abcdef'; i=$((i+1)); done",
+        ]);
+        let error =
+            super::run_local_gh_query(command, std::time::Duration::from_secs(2), 128).unwrap_err();
+        assert_eq!(
+            error,
+            "GitHub pull-request query failed on the controlling host"
+        );
+        let mut command = super::local_gh_command("/bin/sh", &[]);
+        command.args(["-c", "printf '[]'"]);
+        assert_eq!(
+            super::run_local_gh_query(command, std::time::Duration::from_secs(2), 128),
+            Ok("[]".into())
+        );
+    }
+
+    #[test]
+    fn local_gh_stderr_cap_and_spawn_errors_remain_value_blind() {
+        let mut command = super::local_gh_command("/bin/sh", &[]);
+        command.args(["-c", "i=0; while [ $i -lt 4096 ]; do printf 'sensitive-detail' >&2; i=$((i+1)); done; exit 1"]);
+        assert_eq!(
+            super::run_local_gh_query(command, std::time::Duration::from_secs(2), 128),
+            Err("GitHub pull-request query failed on the controlling host".into())
+        );
+        let command = super::local_gh_command("/nonexistent/taarof-test-gh", &[]);
+        assert_eq!(
+            super::run_local_gh_query(command, std::time::Duration::from_secs(2), 128),
+            Err("GitHub CLI is unavailable on the controlling host".into())
+        );
+        let mut command = super::local_gh_command("/bin/sh", &[]);
+        command.args(["-c", "printf 'gh auth login sensitive-detail' >&2; exit 1"]);
+        assert_eq!(
+            super::run_local_gh_query(command, std::time::Duration::from_secs(2), 128),
+            Err("GitHub authentication is required on the controlling host".into())
+        );
+        assert!(super::run_local_gh_command(&["sh".into()]).is_err());
     }
 
     #[test]

@@ -24,6 +24,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 mod auth;
 mod pane_attach;
 mod pty;
+#[cfg(feature = "harness")]
+pub use self::pty::profile as pty_profile;
 mod web_assets;
 
 pub use self::auth::{cleanup_token_file, token_path};
@@ -225,6 +227,13 @@ pub struct HttpControlRequestGuard {
 }
 
 impl HttpControlRequestGuard {
+    #[cfg(test)]
+    pub(crate) fn cancelled_for_tests() -> Self {
+        let guard = Self::new();
+        assert!(guard.cancel_pending());
+        guard
+    }
+
     fn new() -> Self {
         Self {
             phase: Arc::new(AtomicU8::new(CONTROL_REQUEST_PENDING)),
@@ -347,7 +356,32 @@ async fn query_state_projection(
             reply: reply_tx,
         })
         .map_err(bridge_overload_status)?;
-    await_bridge_reply(reply_rx).await
+    let mut data = await_bridge_reply(reply_rx).await?;
+    if pty::check_raw_pty(state).is_err() {
+        restrict_pane_transport(&mut data);
+    }
+    Ok(data)
+}
+
+// State and its three projections start at different levels of this tree.
+// Only rewrite pane capabilities in the HTTP copy, leaving socket state intact.
+fn restrict_pane_transport(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(restrict_pane_transport),
+        Value::Object(fields) => {
+            if let Some(capability) = fields.get_mut("pty_capability") {
+                if capability == "raw_pty" {
+                    *capability = json!("legacy_snapshot");
+                }
+            }
+            for key in ["workspaces", "tabs", "panes"] {
+                if let Some(children) = fields.get_mut(key) {
+                    restrict_pane_transport(children);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 async fn query_health_snapshot(state: &HttpState) -> Result<Value, StatusCode> {
@@ -375,12 +409,10 @@ async fn get_state(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     check_auth(&headers, &state.auth_token)?;
-    let (reply_tx, reply_rx) = oneshot::channel();
-    state
-        .bridge
-        .try_send(HttpBridgeRequest::QueryState { reply: reply_tx })
-        .map_err(bridge_overload_status)?;
-    let data = await_bridge_reply(reply_rx).await?;
+    let mut data = query_state_snapshot(&state).await?;
+    if pty::check_raw_pty(&state).is_err() {
+        restrict_pane_transport(&mut data);
+    }
     Ok(Json(json!({ "ok": true, "data": data })))
 }
 
@@ -846,7 +878,8 @@ fn file_stat_response(
     })
 }
 
-fn resolve_preview_path(
+// Prepare the shared request path without applying endpoint-specific containment.
+fn prepare_request_path(
     cwd: &str,
     raw_path: &str,
 ) -> Result<(PathBuf, PathBuf), FilePreviewRouteError> {
@@ -875,6 +908,14 @@ fn resolve_preview_path(
     } else {
         base.join(requested)
     };
+    Ok((base, candidate))
+}
+
+fn resolve_preview_path(
+    cwd: &str,
+    raw_path: &str,
+) -> Result<(PathBuf, PathBuf), FilePreviewRouteError> {
+    let (base, candidate) = prepare_request_path(cwd, raw_path)?;
     let resolved = candidate
         .canonicalize()
         .map_err(|_| FilePreviewRouteError::NotFound("file not found".to_string()))?;
@@ -890,31 +931,7 @@ fn resolve_missing_stat_path(
     cwd: &str,
     raw_path: &str,
 ) -> Result<(PathBuf, PathBuf), FilePreviewRouteError> {
-    let raw_path = raw_path.trim();
-    if raw_path.is_empty() {
-        return Err(FilePreviewRouteError::BadRequest(
-            "file path is required".to_string(),
-        ));
-    }
-
-    let base = Path::new(cwd)
-        .canonicalize()
-        .map_err(|_| FilePreviewRouteError::NotFound("pane cwd does not exist".to_string()))?;
-    let requested = Path::new(raw_path);
-    if requested
-        .components()
-        .any(|component| matches!(component, Component::Prefix(_)))
-    {
-        return Err(FilePreviewRouteError::BadRequest(
-            "unsupported file path".to_string(),
-        ));
-    }
-
-    let candidate = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        base.join(requested)
-    };
+    let (base, candidate) = prepare_request_path(cwd, raw_path)?;
     let normalized = normalize_stat_candidate(&candidate)?;
     if !normalized.starts_with(&base) {
         return Err(FilePreviewRouteError::Forbidden(
@@ -1195,40 +1212,44 @@ async fn spa_fallback(State(state): State<HttpState>, uri: Uri) -> Response {
 
 // ── Server startup ──
 
-fn build_router_with_web_asset_candidates(
-    bridge: BridgeSender,
-    auth_token: String,
-    event_broadcast: broadcast::Sender<Value>,
+/// Optional runtime dependencies shared by startup and router assembly.
+struct HttpServerOptions {
+    control_config: crate::config::HttpControlConfig,
     web_asset_candidates: Vec<PathBuf>,
-) -> Router {
-    build_router_with_web_asset_candidates_and_catalog(
-        bridge,
-        auth_token,
-        event_broadcast,
-        web_asset_candidates,
-        crate::agent_sessions::default_catalog(),
-        false,
-    )
+    agent_session_catalog: Option<Arc<crate::agent_sessions::AgentSessionCatalog>>,
+    pane_dirty: Arc<PaneDirtyRegistry>,
+    history_reader: crate::history::HistoryReader,
 }
 
-fn build_router_with_web_asset_candidates_and_catalog(
-    bridge: BridgeSender,
-    auth_token: String,
-    event_broadcast: broadcast::Sender<Value>,
-    web_asset_candidates: Vec<PathBuf>,
-    agent_session_catalog: Arc<crate::agent_sessions::AgentSessionCatalog>,
+impl Default for HttpServerOptions {
+    fn default() -> Self {
+        Self {
+            control_config: crate::config::HttpControlConfig::default(),
+            web_asset_candidates: web_asset_candidate_paths(),
+            // Resolve only during router assembly, after startup prerequisites
+            // succeed; disabled/failed startup must not initialize the catalog.
+            agent_session_catalog: None,
+            pane_dirty: Arc::new(PaneDirtyRegistry::default()),
+            history_reader: crate::history::HistoryReader::disabled(),
+        }
+    }
+}
+
+/// Gates are supplied separately from optional dependencies: startup derives
+/// these from the resolved bind, rather than trusting an options default.
+#[derive(Default)]
+struct HttpRouterGates {
     control_enabled: bool,
-) -> Router {
-    build_router_with_web_asset_candidates_catalog_and_dirty(
-        bridge,
-        auth_token,
-        event_broadcast,
-        web_asset_candidates,
-        agent_session_catalog,
-        control_enabled,
-        true,
-        Arc::new(PaneDirtyRegistry::default()),
-    )
+    bind_is_loopback: bool,
+}
+
+impl HttpRouterGates {
+    fn for_bind(control_config: &crate::config::HttpControlConfig, addr: SocketAddr) -> Self {
+        Self {
+            control_enabled: http_control_enabled_for_bind(control_config, addr),
+            bind_is_loopback: addr.ip().is_loopback(),
+        }
+    }
 }
 
 /// A per-router runtime identifier stamped onto every remote protocol frame.
@@ -1238,42 +1259,20 @@ fn generate_runtime_id() -> String {
         .unwrap_or_else(|_| "00000000-0000-4000-8000-000000000000".to_string())
 }
 
-#[allow(clippy::too_many_arguments)] // Router assembly threads explicit runtime dependencies.
-fn build_router_with_web_asset_candidates_catalog_and_dirty(
+fn build_router_with_options(
     bridge: BridgeSender,
     auth_token: String,
     event_broadcast: broadcast::Sender<Value>,
-    web_asset_candidates: Vec<PathBuf>,
-    agent_session_catalog: Arc<crate::agent_sessions::AgentSessionCatalog>,
-    control_enabled: bool,
-    bind_is_loopback: bool,
-    pane_dirty: Arc<PaneDirtyRegistry>,
+    options: HttpServerOptions,
+    gates: HttpRouterGates,
 ) -> Router {
-    build_router_with_web_asset_candidates_catalog_dirty_and_history(
-        bridge,
-        auth_token,
-        event_broadcast,
+    let HttpServerOptions {
         web_asset_candidates,
         agent_session_catalog,
-        control_enabled,
-        bind_is_loopback,
         pane_dirty,
-        crate::history::HistoryReader::disabled(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_router_with_web_asset_candidates_catalog_dirty_and_history(
-    bridge: BridgeSender,
-    auth_token: String,
-    event_broadcast: broadcast::Sender<Value>,
-    web_asset_candidates: Vec<PathBuf>,
-    agent_session_catalog: Arc<crate::agent_sessions::AgentSessionCatalog>,
-    control_enabled: bool,
-    bind_is_loopback: bool,
-    pane_dirty: Arc<PaneDirtyRegistry>,
-    history_reader: crate::history::HistoryReader,
-) -> Router {
+        history_reader,
+        ..
+    } = options;
     let pane_snapshotter = default_pane_snapshotter(bridge.clone());
     let pane_snapshot_slots = Arc::new(Semaphore::new(HTTP_PANE_ATTACH_MAX_SNAPSHOT_WORKERS));
     let pane_attach_hub = PaneAttachHub::new(
@@ -1286,10 +1285,11 @@ fn build_router_with_web_asset_candidates_catalog_dirty_and_history(
     let state = HttpState {
         bridge,
         auth_token: Arc::new(auth_token),
-        control_enabled,
-        bind_is_loopback,
+        control_enabled: gates.control_enabled,
+        bind_is_loopback: gates.bind_is_loopback,
         runtime_id: Arc::new(generate_runtime_id()),
-        agent_session_catalog,
+        agent_session_catalog: agent_session_catalog
+            .unwrap_or_else(crate::agent_sessions::default_catalog),
         event_broadcast,
         web_asset_candidates: Arc::new(web_asset_candidates),
         pane_attach_slots: Arc::new(Semaphore::new(HTTP_PANE_ATTACH_MAX_CONNECTIONS)),
@@ -1305,33 +1305,39 @@ pub fn build_router(
     auth_token: String,
     event_broadcast: broadcast::Sender<Value>,
 ) -> Router {
-    build_router_with_web_asset_candidates(
+    build_router_with_options(
         bridge,
         auth_token,
         event_broadcast,
-        web_asset_candidate_paths(),
+        HttpServerOptions::default(),
+        HttpRouterGates {
+            bind_is_loopback: true,
+            ..Default::default()
+        },
     )
 }
 
 /// Build a router with explicit control/loopback gates for the PTY adapter
-/// tests. Lives in the module body (not `mod tests`) so the `pty` submodule's
-/// tests can reach it.
-#[cfg(test)]
+/// tests and the in-memory performance fixture.
+#[cfg(any(test, feature = "harness"))]
 pub(super) fn test_router_with_gates(
     control_enabled: bool,
     bind_is_loopback: bool,
 ) -> (Router, BridgeReceiver) {
     let (bridge_tx, bridge_rx) = mpsc::channel(16);
     let (event_tx, _) = broadcast::channel(16);
-    let app = build_router_with_web_asset_candidates_catalog_and_dirty(
+    let app = build_router_with_options(
         bridge_tx,
         "secret".to_string(),
         event_tx,
-        Vec::new(),
-        crate::agent_sessions::default_catalog(),
-        control_enabled,
-        bind_is_loopback,
-        Arc::new(PaneDirtyRegistry::default()),
+        HttpServerOptions {
+            web_asset_candidates: Vec::new(),
+            ..Default::default()
+        },
+        HttpRouterGates {
+            control_enabled,
+            bind_is_loopback,
+        },
     );
     (app, bridge_rx)
 }
@@ -1377,11 +1383,7 @@ pub fn start_http_server(
     runtime_dir: &Path,
     config: &crate::config::HttpConfig,
 ) -> Option<(BridgeReceiver, broadcast::Sender<Value>)> {
-    start_http_server_with_control_config(
-        runtime_dir,
-        config,
-        &crate::config::HttpControlConfig::default(),
-    )
+    start_http_server_with_options(runtime_dir, config, HttpServerOptions::default())
 }
 
 pub fn start_http_server_with_control_config(
@@ -1389,11 +1391,13 @@ pub fn start_http_server_with_control_config(
     config: &crate::config::HttpConfig,
     control_config: &crate::config::HttpControlConfig,
 ) -> Option<(BridgeReceiver, broadcast::Sender<Value>)> {
-    start_http_server_with_web_asset_candidates_and_control_config(
+    start_http_server_with_options(
         runtime_dir,
         config,
-        control_config,
-        web_asset_candidate_paths(),
+        HttpServerOptions {
+            control_config: control_config.clone(),
+            ..Default::default()
+        },
     )
 }
 
@@ -1404,12 +1408,14 @@ pub fn start_http_server_with_control_config_and_dirty(
     control_config: &crate::config::HttpControlConfig,
     pane_dirty: Arc<PaneDirtyRegistry>,
 ) -> Option<(BridgeReceiver, broadcast::Sender<Value>)> {
-    start_http_server_with_control_config_dirty_and_history(
+    start_http_server_with_options(
         runtime_dir,
         config,
-        control_config,
-        pane_dirty,
-        crate::history::HistoryReader::disabled(),
+        HttpServerOptions {
+            control_config: control_config.clone(),
+            pane_dirty,
+            ..Default::default()
+        },
     )
 }
 
@@ -1421,13 +1427,15 @@ pub fn start_http_server_with_control_config_dirty_and_history(
     pane_dirty: Arc<PaneDirtyRegistry>,
     history_reader: crate::history::HistoryReader,
 ) -> Option<(BridgeReceiver, broadcast::Sender<Value>)> {
-    start_http_server_with_web_asset_candidates_control_config_dirty_and_history(
+    start_http_server_with_options(
         runtime_dir,
         config,
-        control_config,
-        web_asset_candidate_paths(),
-        pane_dirty,
-        history_reader,
+        HttpServerOptions {
+            control_config: control_config.clone(),
+            pane_dirty,
+            history_reader,
+            ..Default::default()
+        },
     )
 }
 
@@ -1437,11 +1445,13 @@ pub fn start_http_server_with_web_asset_candidates(
     config: &crate::config::HttpConfig,
     web_asset_candidates: Vec<PathBuf>,
 ) -> Option<(BridgeReceiver, broadcast::Sender<Value>)> {
-    start_http_server_with_web_asset_candidates_and_control_config(
+    start_http_server_with_options(
         runtime_dir,
         config,
-        &crate::config::HttpControlConfig::default(),
-        web_asset_candidates,
+        HttpServerOptions {
+            web_asset_candidates,
+            ..Default::default()
+        },
     )
 }
 
@@ -1452,12 +1462,14 @@ pub fn start_http_server_with_web_asset_candidates_and_control_config(
     control_config: &crate::config::HttpControlConfig,
     web_asset_candidates: Vec<PathBuf>,
 ) -> Option<(BridgeReceiver, broadcast::Sender<Value>)> {
-    start_http_server_with_web_asset_candidates_control_config_and_dirty(
+    start_http_server_with_options(
         runtime_dir,
         config,
-        control_config,
-        web_asset_candidates,
-        Arc::new(PaneDirtyRegistry::default()),
+        HttpServerOptions {
+            control_config: control_config.clone(),
+            web_asset_candidates,
+            ..Default::default()
+        },
     )
 }
 
@@ -1469,13 +1481,15 @@ pub fn start_http_server_with_web_asset_candidates_control_config_and_dirty(
     web_asset_candidates: Vec<PathBuf>,
     pane_dirty: Arc<PaneDirtyRegistry>,
 ) -> Option<(BridgeReceiver, broadcast::Sender<Value>)> {
-    start_http_server_with_web_asset_candidates_control_config_dirty_and_history(
+    start_http_server_with_options(
         runtime_dir,
         config,
-        control_config,
-        web_asset_candidates,
-        pane_dirty,
-        crate::history::HistoryReader::disabled(),
+        HttpServerOptions {
+            control_config: control_config.clone(),
+            web_asset_candidates,
+            pane_dirty,
+            ..Default::default()
+        },
     )
 }
 
@@ -1487,6 +1501,24 @@ pub fn start_http_server_with_web_asset_candidates_control_config_dirty_and_hist
     web_asset_candidates: Vec<PathBuf>,
     pane_dirty: Arc<PaneDirtyRegistry>,
     history_reader: crate::history::HistoryReader,
+) -> Option<(BridgeReceiver, broadcast::Sender<Value>)> {
+    start_http_server_with_options(
+        runtime_dir,
+        config,
+        HttpServerOptions {
+            control_config: control_config.clone(),
+            web_asset_candidates,
+            pane_dirty,
+            history_reader,
+            ..Default::default()
+        },
+    )
+}
+
+fn start_http_server_with_options(
+    runtime_dir: &Path,
+    config: &crate::config::HttpConfig,
+    options: HttpServerOptions,
 ) -> Option<(BridgeReceiver, broadcast::Sender<Value>)> {
     if !config.enabled {
         return None;
@@ -1539,24 +1571,14 @@ pub fn start_http_server_with_web_asset_candidates_control_config_dirty_and_hist
 
     let (bridge_tx, bridge_rx) = mpsc::channel::<HttpBridgeRequest>(HTTP_BRIDGE_CAPACITY);
     let (event_tx, _) = broadcast::channel::<Value>(256);
-    let control_enabled = http_control_enabled_for_bind(control_config, addr);
-    if control_config.enabled && !control_enabled {
+    let gates = HttpRouterGates::for_bind(&options.control_config, addr);
+    if options.control_config.enabled && !gates.control_enabled {
         eprintln!(
             "taarof: HTTP control API disabled: [http_control].enabled requires a loopback bind"
         );
     }
 
-    let app = build_router_with_web_asset_candidates_catalog_dirty_and_history(
-        bridge_tx,
-        token.clone(),
-        event_tx.clone(),
-        web_asset_candidates,
-        crate::agent_sessions::default_catalog(),
-        control_enabled,
-        addr.ip().is_loopback(),
-        pane_dirty,
-        history_reader,
-    );
+    let app = build_router_with_options(bridge_tx, token.clone(), event_tx.clone(), options, gates);
 
     std::thread::spawn(move || {
         rt.block_on(async move {
@@ -1618,15 +1640,23 @@ mod tests {
     fn test_router_with_control(token: &str, control_enabled: bool) -> (Router, BridgeReceiver) {
         let (bridge_tx, bridge_rx) = mpsc::channel(8);
         let (event_tx, _) = broadcast::channel(16);
-        let app = build_router_with_web_asset_candidates_and_catalog(
+        let app = build_router_with_options(
             bridge_tx,
             token.to_string(),
             event_tx,
-            Vec::new(),
-            Arc::new(crate::agent_sessions::AgentSessionCatalog::with_scanner(
-                Arc::new(FixedAgentSessionScanner::empty()),
-            )),
-            control_enabled,
+            HttpServerOptions {
+                web_asset_candidates: Vec::new(),
+                agent_session_catalog: Some(Arc::new(
+                    crate::agent_sessions::AgentSessionCatalog::with_scanner(Arc::new(
+                        FixedAgentSessionScanner::empty(),
+                    )),
+                )),
+                ..Default::default()
+            },
+            HttpRouterGates {
+                control_enabled,
+                bind_is_loopback: true,
+            },
         );
         (app, bridge_rx)
     }
@@ -2099,7 +2129,10 @@ mod tests {
                     }
                 })
                 .await;
-                assert!(result.is_ok(), "{target:?} control={control}: client remained {rendered:?} after output stopped");
+                assert!(
+                    result.is_ok(),
+                    "{target:?} control={control}: client remained {rendered:?} after output stopped"
+                );
                 assert!(
                     tokio::time::timeout(Duration::from_millis(80), socket.next())
                         .await
@@ -3166,6 +3199,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn state_advertises_raw_only_with_loopback_control() {
+        for (control, local, expected) in [
+            (false, true, "legacy_snapshot"),
+            (true, false, "legacy_snapshot"),
+            (true, true, "raw_pty"),
+        ] {
+            let (app, mut rx) = test_router_with_gates(control, local);
+            tokio::spawn(async move {
+                let panes = serde_json::json!([
+                    {"pty_capability":"raw_pty","attach_supported":true},
+                    {"pty_capability":"legacy_snapshot"}
+                ]);
+                let tabs = serde_json::json!([{"panes": panes}]);
+                let workspaces = serde_json::json!([{"tabs": tabs}]);
+                while let Some(request) = rx.recv().await {
+                    match request {
+                        HttpBridgeRequest::QueryState { reply } => {
+                            let _ = reply.send(serde_json::json!({"workspaces": workspaces}));
+                        }
+                        HttpBridgeRequest::QueryStateProjection { projection, reply } => {
+                            let payload = match projection {
+                                crate::api::StateProjection::Workspaces => workspaces.clone(),
+                                crate::api::StateProjection::Tabs => tabs.clone(),
+                                crate::api::StateProjection::Panes => panes.clone(),
+                            };
+                            let _ = reply.send(payload);
+                        }
+                        _ => panic!("unexpected bridge request"),
+                    }
+                }
+            });
+            for uri in [
+                "/api/v1/state",
+                "/api/v1/workspaces",
+                "/api/v1/tabs",
+                "/api/v1/panes",
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(uri)
+                            .header("authorization", "Bearer secret")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let panes = match uri {
+                    "/api/v1/state" => &body["data"]["workspaces"][0]["tabs"][0]["panes"],
+                    "/api/v1/workspaces" => &body["data"][0]["tabs"][0]["panes"],
+                    "/api/v1/tabs" => &body["data"][0]["panes"],
+                    "/api/v1/panes" => &body["data"],
+                    _ => unreachable!(),
+                };
+                assert_eq!(panes[0]["pty_capability"], expected, "{uri}");
+                assert_eq!(panes[0]["attach_supported"], true, "{uri}");
+                assert_eq!(panes[1]["pty_capability"], "legacy_snapshot", "{uri}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn state_endpoint_sends_bridge_request_with_valid_auth() {
         let (app, rx) = test_router("secret");
 
@@ -3252,16 +3351,19 @@ mod tests {
 
         let (bridge, _bridge_rx) = mpsc::channel(1);
         let (event_tx, _) = broadcast::channel(1);
-        let app = build_router_with_web_asset_candidates_catalog_dirty_and_history(
+        let app = build_router_with_options(
             bridge,
             "secret".to_string(),
             event_tx,
-            Vec::new(),
-            crate::agent_sessions::default_catalog(),
-            false,
-            true,
-            Arc::new(PaneDirtyRegistry::default()),
-            reader,
+            HttpServerOptions {
+                web_asset_candidates: Vec::new(),
+                history_reader: reader,
+                ..Default::default()
+            },
+            HttpRouterGates {
+                bind_is_loopback: true,
+                ..Default::default()
+            },
         );
         let response = app
             .oneshot(
@@ -3305,6 +3407,143 @@ mod tests {
         assert!(json["error"]
             .as_str()
             .is_some_and(|error| !error.is_empty()));
+    }
+
+    #[test]
+    fn request_path_preparation_preserves_relative_absolute_and_trimmed_paths() {
+        let root = unique_temp_dir("request-path-forms");
+        let base = root.canonicalize().unwrap();
+        let cwd = root.to_str().unwrap();
+        let expected = base.join("nested/file.rs");
+        for raw in ["nested/file.rs", "  nested/file.rs  "] {
+            assert!(matches!(
+                prepare_request_path(cwd, raw),
+                Ok((actual_base, candidate)) if actual_base == base && candidate == expected
+            ));
+        }
+        assert!(matches!(
+            prepare_request_path(cwd, expected.to_str().unwrap()),
+            Ok((actual_base, candidate)) if actual_base == base && candidate == expected
+        ));
+        // Preparation leaves parent components for the endpoint's containment policy.
+        assert!(matches!(
+            prepare_request_path(cwd, "../outside.rs"),
+            Ok((actual_base, candidate))
+                if actual_base == base && candidate == base.join("../outside.rs")
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn path_resolvers_preserve_empty_and_missing_cwd_error_precedence() {
+        let root = unique_temp_dir("request-path-errors");
+        let missing_cwd = root.join("absent");
+        for resolver in [resolve_preview_path, resolve_missing_stat_path] {
+            assert!(matches!(
+                resolver(missing_cwd.to_str().unwrap(), " \t "),
+                Err(FilePreviewRouteError::BadRequest(message)) if message == "file path is required"
+            ));
+            assert!(matches!(
+                resolver(missing_cwd.to_str().unwrap(), "file.rs"),
+                Err(FilePreviewRouteError::NotFound(message)) if message == "pane cwd does not exist"
+            ));
+        }
+        assert!(matches!(
+            resolve_preview_path(root.to_str().unwrap(), "absent.rs"),
+            Err(FilePreviewRouteError::NotFound(message)) if message == "file not found"
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn path_resolvers_preserve_existing_and_missing_inside_cwd() {
+        let root = unique_temp_dir("request-path-contained");
+        std::fs::write(root.join("file.rs"), "inside").unwrap();
+        let base = root.canonicalize().unwrap();
+        let cwd = root.to_str().unwrap();
+        for raw in [
+            " file.rs ".to_string(),
+            base.join("file.rs").display().to_string(),
+        ] {
+            assert!(matches!(
+                resolve_preview_path(cwd, &raw),
+                Ok((actual_base, resolved)) if actual_base == base && resolved == base.join("file.rs")
+            ));
+        }
+        for raw in [
+            "nested/../absent.rs".to_string(),
+            base.join("absent.rs").display().to_string(),
+        ] {
+            assert!(matches!(
+                resolve_missing_stat_path(cwd, &raw),
+                Ok((actual_base, resolved)) if actual_base == base && resolved == base.join("absent.rs")
+            ));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn path_resolvers_reject_direct_outside_candidates() {
+        let root = unique_temp_dir("request-path-outside");
+        let cwd = root.join("workspace");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(root.join("outside.rs"), "outside").unwrap();
+        for raw in [
+            "../outside.rs".to_string(),
+            root.join("outside.rs").display().to_string(),
+        ] {
+            assert!(matches!(
+                resolve_preview_path(cwd.to_str().unwrap(), &raw),
+                Err(FilePreviewRouteError::Forbidden(message))
+                    if message == "file preview is limited to the pane cwd"
+            ));
+        }
+        for raw in [
+            "../absent.rs".to_string(),
+            root.join("absent.rs").display().to_string(),
+        ] {
+            assert!(matches!(
+                resolve_missing_stat_path(cwd.to_str().unwrap(), &raw),
+                Err(FilePreviewRouteError::Forbidden(message))
+                    if message == "file stat is limited to the pane cwd"
+            ));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_path_rejects_existing_symlink_outside_cwd() {
+        let root = unique_temp_dir("preview-path-symlink");
+        let cwd = root.join("workspace");
+        std::fs::create_dir(&cwd).unwrap();
+        let outside = root.join("outside.rs");
+        std::fs::write(&outside, "outside").unwrap();
+        std::os::unix::fs::symlink(outside, cwd.join("linked.rs")).unwrap();
+        assert!(matches!(
+            resolve_preview_path(cwd.to_str().unwrap(), "linked.rs"),
+            Err(FilePreviewRouteError::Forbidden(message))
+                if message == "file preview is limited to the pane cwd"
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_stat_path_rejects_absent_path_below_outside_symlink() {
+        let root = unique_temp_dir("stat-path-symlink");
+        let cwd = root.join("workspace");
+        let outside = root.join("outside");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(outside, cwd.join("linked")).unwrap();
+        // Walk past a missing parent before discovering the existing symlink ancestor.
+        assert!(matches!(
+            resolve_missing_stat_path(cwd.to_str().unwrap(), "linked/missing/absent.rs"),
+            Err(FilePreviewRouteError::Forbidden(message))
+                if message == "file stat is limited to the pane cwd"
+        ));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn file_preview_state(cwd: &Path, remote_shell: bool, cwd_host: Option<&str>) -> Value {
@@ -4346,6 +4585,99 @@ mod tests {
             &config,
             SocketAddr::from(([0, 0, 0, 0], 7800))
         ));
+    }
+
+    #[test]
+    fn http_assembly_defaults_do_not_enable_control_or_assume_loopback() {
+        let options = HttpServerOptions::default();
+        let gates = HttpRouterGates::default();
+        assert!(!options.control_config.enabled);
+        assert!(options.agent_session_catalog.is_none());
+        assert!(!gates.control_enabled);
+        assert!(!gates.bind_is_loopback);
+        for addr in [
+            SocketAddr::from(([127, 0, 0, 1], 7800)),
+            SocketAddr::from(([0, 0, 0, 0], 7800)),
+        ] {
+            assert!(!HttpRouterGates::for_bind(&options.control_config, addr).control_enabled);
+        }
+    }
+
+    #[test]
+    fn public_startup_convenience_keeps_disabled_http_without_token_file() {
+        let root = unique_temp_dir("disabled-http-options");
+        let runtime_dir = root.join("runtime");
+        let config = crate::config::HttpConfig::default();
+        assert!(!config.enabled);
+        assert!(start_http_server(&runtime_dir, &config).is_none());
+        assert!(!token_path(&runtime_dir).exists());
+        assert!(!runtime_dir.exists());
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_router_convenience_keeps_authenticated_control_disabled() {
+        let (bridge, mut receiver) = mpsc::channel(1);
+        let (events, _) = broadcast::channel(1);
+        let response = build_router(bridge, "secret".to_string(), events)
+            .oneshot(control_request(
+                "/api/v1/control/split-pane",
+                Some("secret"),
+                serde_json::json!({ "direction": "vertical" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn http_options_control_uses_resolved_loopback_bind() {
+        for (address, allowed) in [
+            ("127.0.0.1:7800", true),
+            ("[::1]:7800", true),
+            ("0.0.0.0:7800", false),
+            ("[::]:7800", false),
+        ] {
+            let options = HttpServerOptions {
+                control_config: crate::config::HttpControlConfig { enabled: true },
+                web_asset_candidates: Vec::new(),
+                ..Default::default()
+            };
+            let gates =
+                HttpRouterGates::for_bind(&options.control_config, address.parse().unwrap());
+            assert_eq!(gates.control_enabled, allowed);
+            assert_eq!(gates.bind_is_loopback, allowed);
+            let (bridge, mut receiver) = mpsc::channel(1);
+            let (events, _) = broadcast::channel(1);
+            let responder = tokio::spawn(async move {
+                if let Some(HttpBridgeRequest::ControlAction { reply, .. }) = receiver.recv().await
+                {
+                    let _ = reply.send(Ok(serde_json::json!({ "ok": true })));
+                    true
+                } else {
+                    false
+                }
+            });
+            let response =
+                build_router_with_options(bridge, "secret".to_string(), events, options, gates)
+                    .oneshot(control_request(
+                        "/api/v1/control/split-pane",
+                        Some("secret"),
+                        serde_json::json!({ "direction": "vertical" }),
+                    ))
+                    .await
+                    .unwrap();
+            assert_eq!(
+                response.status(),
+                if allowed {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+            );
+            assert_eq!(responder.await.unwrap(), allowed);
+        }
     }
 
     #[test]
