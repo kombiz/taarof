@@ -1819,6 +1819,29 @@ cwd = "{cwd}"
             ],
         )
 
+    def test_ssh_tmux_ensure_ends_ssh_options_before_host(self) -> None:
+        cli = load_cli_module()
+        captured: list[list[str]] = []
+
+        def fake_run(argv, **kwargs):
+            captured.append(argv)
+            return cli.subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with patch.object(cli.subprocess, "run", side_effect=fake_run):
+            step = cli._ssh_tmux_ensure(
+                "remote.example", "dev-session", "/srv/repo", dry_run=False
+            )
+
+        self.assertEqual(len(captured), 1)
+        argv = captured[0]
+        self.assertEqual(argv[0], "ssh")
+        host_index = argv.index("remote.example")
+        self.assertGreater(host_index, 0)
+        self.assertEqual(argv[host_index - 1], "--")
+        self.assertEqual(argv[host_index + 1], step["command"])
+        self.assertEqual(step["action"], "ensured")
+        self.assertEqual(step["exit_code"], 0)
+
 
 class AgentLsRenderTests(unittest.TestCase):
     MULTI_AGENT_STATE = {
