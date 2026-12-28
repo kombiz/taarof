@@ -416,6 +416,8 @@ jobs:
         uses: actions/checkout@v4
       - name: Validate local HTTP contracts
         run: python3 testing/test_http_contract_docs.py -v
+      - name: Run CLI test suite
+        run: python3 taarof-cli/test_taarof_cli.py -v
       - name: Install shell test dependencies
         run: sudo apt-get update && sudo apt-get install -y zsh fish
       - name: Verify shell integration

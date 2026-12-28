@@ -9,8 +9,7 @@ This repository is public. Keep private hostnames, people, clients and machine p
 
 - `mise run ci` is the full gate. Clippy treats warnings as errors. `rust-toolchain.toml` sets the Rust
   version for CI and rustup. Dependabot raises it monthly; fix new lints in that PR.
-- GitHub CI does not run two suites. Run them yourself when you touch that code:
-  - CLI: `python3 taarof-cli/test_taarof_cli.py`
+- GitHub CI does not run the remote helper suite. Run it yourself when you touch that code:
   - remote helper: `cargo test --manifest-path taarof-remote/Cargo.toml`
 - Use a short `TMPDIR` path for tests. A long path breaks the Unix socket fixtures.
 - For container checks use `testing/kasm/container-run.sh`. Never `docker compose run` a build or test: it
