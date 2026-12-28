@@ -26,6 +26,4 @@ Not blocked: #10, #23, #30, #32, #44, #96, #119 and #122.
 Suggested order, not a hard block:
 
 - Update #114 first. #121 changed `ci.yml` on 2026-12-24, and #122 edits it too.
-- Add the CLI suite to GitHub CI before #44 and #119. Without that, their tests run only on a contributor's
-  machine.
 - Rebase #44 before review. Its last CI run is from September, and one review comment is open.
