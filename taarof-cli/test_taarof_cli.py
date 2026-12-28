@@ -129,6 +129,7 @@ class HttpAuthTests(unittest.TestCase):
         ):
             self.assertEqual(cli.main(["runtime-identity"]), 0)
             self.assertEqual(cli.main(["--session", "other", "runtime-identity"]), 0)
+            self.assertEqual(cli.main(["--session", "", "runtime-identity"]), 0)
         with (
             patch.dict(os.environ, {"TAAROF_SESSION": "   "}, clear=True),
             patch.object(cli, "http_get", fake_http_get),
@@ -139,6 +140,7 @@ class HttpAuthTests(unittest.TestCase):
         self.assertEqual(calls, [
             ("/api/v1/runtime-identity", "dev"),
             ("/api/v1/runtime-identity", "other"),
+            ("/api/v1/runtime-identity", ""),
             ("/api/v1/runtime-identity", None),
         ])
 
@@ -150,8 +152,9 @@ class HttpAuthTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "TAAROF_SOCK"):
                     cli._registry_data(None)
                 (runtime_dir / f"taarof-current-{cli._session_storage_key('dev')}.json").write_text("{}")
-                with self.assertRaisesRegex(SystemExit, "1 named-session registry .*--session NAME"):
-                    cli._registry_data(None)
+                for unnamed in (None, "", "   "):
+                    with self.assertRaisesRegex(SystemExit, "1 named-session registry .*--session NAME"):
+                        cli._registry_data(unnamed)
 
     def test_version_report_defaults_to_taarof_session(self) -> None:
         cli = load_cli_module()
@@ -162,7 +165,38 @@ class HttpAuthTests(unittest.TestCase):
             patch.object(cli, "_emit"),
         ):
             self.assertEqual(cli.main(["--version"]), 0)
-        self.assertEqual(seen, ["dev"])
+            self.assertEqual(cli.main(["--session", "other", "--version"]), 0)
+            self.assertEqual(cli.main(["--session", "", "--version"]), 0)
+            self.assertEqual(cli.main(["--session=", "--version"]), 0)
+        self.assertEqual(seen, ["dev", "other", "", ""])
+
+    def test_version_report_explicit_empty_session_reads_unnamed_registry(self) -> None:
+        cli = load_cli_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime_dir = Path(tmp)
+            (runtime_dir / "taarof-current.json").write_text(
+                json.dumps({"identity": {"app_version": "0.1.0-unnamed"}}),
+                encoding="utf-8",
+            )
+            (runtime_dir / f"taarof-current-{cli._session_storage_key('dev')}.json").write_text(
+                json.dumps({"identity": {"app_version": "0.2.0-dev"}}),
+                encoding="utf-8",
+            )
+            emitted = []
+            with (
+                patch.dict(
+                    os.environ,
+                    {"XDG_RUNTIME_DIR": tmp, "TAAROF_SESSION": "dev"},
+                    clear=True,
+                ),
+                patch.object(cli, "_emit", lambda report, _pretty: emitted.append(report)),
+            ):
+                self.assertEqual(cli.main(["--version"]), 0)
+                self.assertEqual(cli.main(["--session", "", "--version"]), 0)
+        self.assertEqual(
+            [report["identity"]["app_version"] for report in emitted],
+            ["0.2.0-dev", "0.1.0-unnamed"],
+        )
 
 
 class HistoryTests(unittest.TestCase):

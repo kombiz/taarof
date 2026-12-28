@@ -65,10 +65,11 @@ def _registry_path(session: str | None) -> Path:
 
 
 def _registry_data(session: str | None) -> dict[str, Any]:
-    reg = _registry_path(session)
+    normalized = session.strip() if session else None
+    reg = _registry_path(normalized)
     if not reg.exists():
         hint = "Set TAAROF_SOCK to override."
-        named = sorted(reg.parent.glob("taarof-current-*.json")) if not session else []
+        named = sorted(reg.parent.glob("taarof-current-*.json")) if not normalized else []
         if named:
             # A channel launcher may run the app under TAAROF_SESSION;
             # its registry is session-keyed, so the unnamed lookup misses it.
@@ -3568,7 +3569,9 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     wants_version, version_session = _version_requested(raw_argv)
     if wants_version:
-        report = build_version_report(version_session or _default_session())
+        report = build_version_report(
+            version_session if version_session is not None else _default_session()
+        )
         _emit(report, "--pretty" in raw_argv)
         return 0
 
