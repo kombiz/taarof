@@ -482,12 +482,18 @@ impl TerminalStateModel {
                 self.join_previous = false;
             }
             '\x08' => {
-                self.cursor.col = self.cursor.col.saturating_sub(1);
+                self.move_left(1);
                 self.join_previous = false;
             }
             c if c >= ' ' => self.put_char(c),
             _ => {}
         }
+    }
+
+    /// A cursor in the deferred-wrap column still sits on the last cell.
+    fn move_left(&mut self, cells: usize) {
+        let col = self.cursor.col.min(self.cols.saturating_sub(1));
+        self.cursor.col = col.saturating_sub(cells);
     }
 
     fn handle_esc(&mut self, ch: char) {
@@ -554,12 +560,7 @@ impl TerminalStateModel {
                     self.cols - 1,
                 )
             }
-            'D' => {
-                self.cursor.col = self
-                    .cursor
-                    .col
-                    .saturating_sub(params.first().copied().unwrap_or(1))
-            }
+            'D' => self.move_left(params.first().copied().unwrap_or(1)),
             'J' if params.first().copied().unwrap_or(0) == 2 => {
                 *self.active_screen_mut() = blank_screen(self.cols, self.rows)
             }
@@ -1002,6 +1003,21 @@ mod tests {
         let projection = wrap.projection().unwrap();
         assert_eq!(projection.visible_text[0], "x".repeat(80));
         assert_eq!(projection.visible_text[1], "next");
+    }
+
+    #[test]
+    fn moving_left_from_deferred_wrap_starts_at_the_last_cell() {
+        for (left, expected) in [
+            (b"\x08".as_slice(), "abcXe"),
+            (b"\x1b[D".as_slice(), "abcXe"),
+            (b"\x1b[2D".as_slice(), "abXde"),
+        ] {
+            let mut model = TerminalStateModel::new(5, 2);
+            model.feed(b"abcde");
+            model.feed(left);
+            model.feed(b"X");
+            assert_eq!(model.projection().unwrap().visible_text[0], expected);
+        }
     }
 
     #[test]
