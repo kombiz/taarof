@@ -64,19 +64,23 @@ def _registry_path(session: str | None) -> Path:
     return _runtime_dir() / name
 
 
-def _registry_data(session: str | None) -> dict[str, Any]:
+def _named_session_hint(reg: Path, session: str | None) -> str | None:
     normalized = session.strip() if session else None
-    reg = _registry_path(normalized)
+    named = sorted(reg.parent.glob("taarof-current-*.json")) if not normalized else []
+    if not named:
+        return None
+    # A channel launcher may run the app under TAAROF_SESSION;
+    # its registry is session-keyed, so the unnamed lookup misses it.
+    return (
+        f"{len(named)} named-session registr{'y' if len(named) == 1 else 'ies'} "
+        f"found in {reg.parent}; pass --session NAME or set TAAROF_SESSION."
+    )
+
+
+def _registry_data(session: str | None) -> dict[str, Any]:
+    reg = _registry_path(session)
     if not reg.exists():
-        hint = "Set TAAROF_SOCK to override."
-        named = sorted(reg.parent.glob("taarof-current-*.json")) if not normalized else []
-        if named:
-            # A channel launcher may run the app under TAAROF_SESSION;
-            # its registry is session-keyed, so the unnamed lookup misses it.
-            hint = (
-                f"{len(named)} named-session registr{'y' if len(named) == 1 else 'ies'} "
-                f"exist in {reg.parent}; pass --session NAME or set TAAROF_SESSION."
-            )
+        hint = _named_session_hint(reg, session) or "Set TAAROF_SOCK to override."
         raise SystemExit(f"taarof registry not found at {reg}. Is the app running? {hint}")
     try:
         data = json.loads(reg.read_text())
@@ -1345,6 +1349,9 @@ def check_app_registry(session: str | None) -> tuple[dict[str, Any], dict[str, A
             f"registry not found at {reg} — the taarof app does not appear to be "
             f"running (missing app)."
         )
+        named_hint = _named_session_hint(reg, session)
+        if named_hint:
+            detail += f" {named_hint}"
         if override:
             detail += f" TAAROF_SOCK={override} is set and will be used for the socket check."
             facts["socket_path"] = override

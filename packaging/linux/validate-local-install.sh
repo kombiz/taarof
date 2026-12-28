@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The fake runtime fixtures below publish the unnamed registry, so never let an
+# inherited TAAROF_SESSION redirect CLI checks to a named session.
+unset TAAROF_SESSION
+
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/../.." && pwd)"
 prefix="$(mktemp -d)"

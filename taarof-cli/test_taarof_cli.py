@@ -153,8 +153,14 @@ class HttpAuthTests(unittest.TestCase):
                     cli._registry_data(None)
                 (runtime_dir / f"taarof-current-{cli._session_storage_key('dev')}.json").write_text("{}")
                 for unnamed in (None, "", "   "):
-                    with self.assertRaisesRegex(SystemExit, "1 named-session registry .*--session NAME"):
+                    with self.assertRaisesRegex(SystemExit, "1 named-session registry found in .*--session NAME"):
                         cli._registry_data(unnamed)
+                    record, _facts = cli.check_app_registry(unnamed)
+                    self.assertEqual(record["status"], "error")
+                    self.assertRegex(
+                        record["detail"],
+                        "1 named-session registry found in .*--session NAME",
+                    )
 
     def test_version_report_defaults_to_taarof_session(self) -> None:
         cli = load_cli_module()
@@ -1351,6 +1357,26 @@ class WorkReportingTests(unittest.TestCase):
             self.assertEqual(
                 cli.main(["--session", "dev", "work-report", "progress"]), 0
             )
+        self.assertEqual(calls[0][1], "dev")
+
+    def test_work_report_ignores_taarof_session_default_in_favor_of_context(self) -> None:
+        cli = load_cli_module()
+        calls = []
+
+        def fake_socket_send(message, session=None):
+            calls.append((message, session))
+            return {"ok": True}
+
+        with (
+            patch.dict(
+                os.environ,
+                {**self.CONTEXT, "TAAROF_SESSION": "other", "TAAROF_WORK_SESSION": "dev"},
+                clear=True,
+            ),
+            patch.object(cli, "socket_send", fake_socket_send),
+            patch.object(cli, "_emit"),
+        ):
+            self.assertEqual(cli.main(["work-report", "progress"]), 0)
         self.assertEqual(calls[0][1], "dev")
 
     def test_work_report_stops_when_context_is_missing(self) -> None:
