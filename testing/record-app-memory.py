@@ -3,7 +3,7 @@
 
 ``watch`` follows an app that you already use. It only reads /proc and stops
 when the app ends. ``soak`` starts its own app with a private HOME, keeps eight
-panes busy, and opens and closes a tab every 30 seconds. ``report`` prints a
+panes busy, and opens and closes one tab for each sample. ``report`` prints a
 recorded file as a table.
 """
 
@@ -119,17 +119,14 @@ def soak(binary: Path, cli: Path, output: Path, interval: float, hours: float) -
                 raise SystemExit("the app did not open its socket; is TMPDIR too long?")
             for number in range(8):
                 ask("create-tab", "--name", f"busy {number}", "--command", BUSY)
-            last = time.monotonic()
             tabs = 0
 
             def churn() -> None:
-                nonlocal last, tabs
-                if time.monotonic() - last >= 30:
-                    last = time.monotonic()
-                    made = ask("create-tab", "--name", "short", "--command", "seq 1 5000; exec cat")
-                    time.sleep(1)
-                    ask("close-tab", str(made["tab_id"]))
-                    tabs += 1
+                nonlocal tabs
+                made = ask("create-tab", "--name", "short", "--command", "seq 1 5000; exec cat")
+                time.sleep(1)
+                ask("close-tab", str(made["tab_id"]))
+                tabs += 1
 
             record(app.pid, output, interval, hours, churn)
             if app.poll() is not None:

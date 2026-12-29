@@ -141,7 +141,7 @@ file. It never touches the app.
 - **Your own window, for days:** `python3 testing/record-app-memory.py watch --pid PID --output memory.csv`.
   It stops when the app ends.
 - **An isolated app, without a person:** the `soak` command starts the app with a private
-  home, keeps eight panes busy, and opens and closes a tab every 30 seconds. Start it with
+  home, keeps eight panes busy, and opens and closes one tab for each sample. Start it with
   `env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a`. Without `env -u`, the window
   opens on your real Wayland desktop.
 - **The curve:** `python3 testing/record-app-memory.py report memory.csv` prints a table and the

@@ -10,7 +10,7 @@ release builds, four logical CPUs. See [how to repeat it](../performance.md).
 **Finding, not a pass.** Closed tabs leave memory and one open file behind. Issue
 [#135](https://github.com/kombiz/taarof/issues/135) has the details.
 
-The `soak` command kept eight panes busy and opened and closed one tab every 30 seconds,
+The `soak` command kept eight panes busy and opened and closed one tab about every minute,
 294 in total. The display was virtual, with software drawing (`GSK_RENDERER=cairo`), on an
 AMD EPYC 9V74. The app binary has SHA-256
 `f79a7fec83f4ceee1f804a7f546d05bb22e04cdfd8b0b513207606c0a8502289`.
