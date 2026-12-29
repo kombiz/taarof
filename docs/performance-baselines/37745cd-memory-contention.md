@@ -29,7 +29,7 @@ AMD EPYC 9V74. The app binary has SHA-256
 - **Growth:** 38.5, 37.9, 37.9 and 37.9 MiB an hour in hours two to five. The curve does not
   bend. The app used no swap.
 - **Open files:** 58.8 more an hour, one for each closed tab.
-- **Threads and CPU:** threads stay at 56. The app uses about 3.5% of one CPU.
+- **Threads and CPU:** threads stay at 56. The app uses about 3.4% of one CPU.
 
 Short hidden runs of an installed development build separate the causes. An idle app stays
 flat. Eight very busy panes level off when their replay buffers are full. Closing tabs with
