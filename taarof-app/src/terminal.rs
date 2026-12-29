@@ -4094,6 +4094,90 @@ mod tests {
         assert_eq!(crate::mise::task_subscriber_count_for_test(), 0);
     }
 
+    /// Run the GTK main loop until `check` holds, or give up after five seconds.
+    fn spin_until(check: impl Fn() -> bool) -> bool {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !check() {
+            if Instant::now() > until {
+                return false;
+            }
+            while glib::MainContext::default().pending() {
+                glib::MainContext::default().iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+
+    #[test]
+    #[ignore = "requires an owned GTK display (xvfb-run)"]
+    fn closed_tab_frees_its_terminal_and_ends_its_program() {
+        use gtk::prelude::*;
+        let _glib_guard = crate::glib_main_context_test_guard();
+        adw::init().expect("owned GTK display");
+        let cfg = crate::config::ghostty_config();
+
+        // Control: without Taarof's handlers a dropped terminal is freed.
+        let plain = vte::Terminal::new().downgrade();
+        assert!(plain.upgrade().is_none(), "the control must be freed");
+
+        let (terminal, container) = super::build_terminal(&cfg);
+        let built = terminal.downgrade();
+        drop((terminal, container));
+        let built_freed = spin_until(|| built.upgrade().is_none());
+
+        let runtime = crate::RuntimeHandle::new();
+        let state = runtime.shared_state();
+        let stack = gtk::Stack::new();
+        let tab_list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        content.append(&tab_list);
+        content.append(&stack);
+        let window = adw::ApplicationWindow::builder()
+            .default_width(800)
+            .default_height(400)
+            .content(&content)
+            .build();
+        window.present();
+        let open = |name: &str| {
+            let argv = ["/bin/sh", "-c", "seq 1 5000; exec cat"].map(String::from);
+            let id =
+                super::create_terminal_with_command(&runtime, &stack, name, None, argv.to_vec());
+            crate::sidebar::add_tab_row(&tab_list, &state, &stack, id, name, true);
+            super::wire_tab_terminals(&state, &stack, &tab_list, &window, id);
+            id
+        };
+        open("stays");
+        let tab_id = open("closes");
+        let (closed, child) = {
+            let st = state.borrow();
+            let leaf = st.find_tab(tab_id).unwrap().1.panes.leaf(0).unwrap();
+            let child = leaf.broker.as_ref().unwrap().pane().child_pid();
+            (leaf.terminal.downgrade(), child)
+        };
+        assert!(
+            spin_until(|| closed
+                .upgrade()
+                .and_then(|terminal| terminal.vadjustment())
+                .is_some_and(|rows| rows.upper() > 4000.0)),
+            "the tab must hold scrollback before it closes"
+        );
+        let running = || Path::new(&format!("/proc/{child}")).exists();
+        assert!(running());
+
+        let errors = crate::sidebar::close_tab_by_id(&tab_list, &state, &stack, tab_id);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(state.borrow().find_tab(tab_id).is_none());
+        let closed_freed = spin_until(|| closed.upgrade().is_none());
+        let program_ended = spin_until(|| !running());
+        window.destroy();
+        assert_eq!(
+            (built_freed, closed_freed, program_ended),
+            (true, true, true),
+            "(built terminal freed, closed tab's terminal freed, program ended)"
+        );
+    }
+
     fn detached_poll_snapshot(
         state: &AppState,
     ) -> Vec<(
