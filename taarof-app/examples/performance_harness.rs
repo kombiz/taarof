@@ -11,7 +11,20 @@ fn main() {
         .unwrap_or_else(|| usage())
         .parse::<usize>()
         .unwrap_or_else(|_| usage());
-    if amount == 0 || args.next().is_some() {
+    if args.next().is_some() {
+        usage();
+    }
+
+    if workload == "checkpoint-contention" {
+        // Sixteen is the limit for browser observers of one pane.
+        if amount > 16 {
+            usage();
+        }
+        println!("{}", terminal::contention(amount));
+        return;
+    }
+
+    if amount == 0 {
         usage();
     }
 
@@ -38,6 +51,6 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: performance_harness <runtime-probe|session-restore> <iterations>\n       performance_harness terminal-profile <8|32|64>");
+    eprintln!("usage: performance_harness <runtime-probe|session-restore> <iterations>\n       performance_harness terminal-profile <8|32|64>\n       performance_harness checkpoint-contention <0-16 readers>");
     std::process::exit(2);
 }
