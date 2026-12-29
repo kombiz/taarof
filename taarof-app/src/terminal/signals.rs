@@ -59,15 +59,18 @@ pub(super) fn connect_pane_focus_tracking(
     labels: &crate::sidebar::TabLabels,
 ) {
     let state_for_focus = state.clone();
-    let terminal_for_focus = terminal.clone();
+    let terminal_for_focus = terminal.downgrade();
     let labels_for_focus = labels.clone();
     let focus_ctrl = gtk::EventControllerFocus::new();
     focus_ctrl.connect_enter(move |_| {
+        let Some(terminal) = terminal_for_focus.upgrade() else {
+            return;
+        };
         let mut st = state_for_focus.borrow_mut();
         st.set_focused_pane(tab_id, pane_id);
         drop(st);
         super::update_tab_labels_from_terminal(
-            &terminal_for_focus,
+            &terminal,
             &labels_for_focus.cwd_label,
             &labels_for_focus.branch_label,
         );
@@ -702,11 +705,10 @@ pub(super) fn connect_output_tracking(
     let state_for_scan = state.clone();
     let term_stack_for_scan = term_stack.clone();
     let tab_list_for_scan = tab_list.clone();
-    let terminal_for_scan = terminal.clone();
     let dirty_for_output = state.borrow().pane_dirty.clone();
     let scan_generation = Rc::new(Cell::new(0u64));
     let generation_for_signal = scan_generation.clone();
-    terminal.connect_contents_changed(move |_term| {
+    terminal.connect_contents_changed(move |terminal| {
         dirty_for_output.mark_dirty(tab_id, pane_id);
         tracker.set(Some(std::time::Instant::now()));
 
@@ -717,7 +719,7 @@ pub(super) fn connect_output_tracking(
         let state = state_for_scan.clone();
         let term_stack = term_stack_for_scan.clone();
         let tab_list = tab_list_for_scan.clone();
-        let terminal = terminal_for_scan.clone();
+        let terminal = terminal.clone();
         glib::timeout_add_local_once(OUTPUT_SCAN_DEBOUNCE, move || {
             if generation_for_timeout.get() != generation {
                 return;
