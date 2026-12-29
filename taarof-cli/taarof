@@ -110,7 +110,7 @@ def _registry_data(session: str | None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 #: Keep in step with taarof-app/Cargo.toml `version`; a contract test enforces it.
-CLI_VERSION = "0.1.0"
+CLI_VERSION = "0.2.0"
 IDENTITY_SCHEMA = "taarof.identity.v1"
 VERSION_SCHEMA = "taarof.version.v1"
 

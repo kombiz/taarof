@@ -32,8 +32,9 @@ arg "[channel]" default="main" help="Public source branch" {
   choices "main" "kmux"
 }
 flag "--prefix <prefix>" help="Installation prefix (default: ~/.local)"
+flag "--revision <revision>" help="Older commit or tag on that branch, for a rollback (default: newest)"
 '''
-run = 'python3 packaging/linux/install-channel.py "$usage_channel" --prefix "${usage_prefix:-$HOME/.local}"'
+run = 'python3 packaging/linux/install-channel.py "$usage_channel" --prefix "${usage_prefix:-$HOME/.local}" ${usage_revision:+--revision "$usage_revision"}'
 
 [tasks."install:checkout"]
 description = "Build and install this checkout under an explicit prefix (developer packaging)"

@@ -5,37 +5,18 @@ pushed. The tarball is the supported Linux x86_64 install artifact and the
 source artifact for downstream binary packages. Pull requests continue to validate
 formatting, tests, builds, and local Linux packaging before release tags are cut.
 
-## CI runner isolation policy
+## CI runners
 
-Every pull-request-reachable job runs on a statically selected GitHub-hosted
-runner (`ubuntu-latest`), not persistent self-hosted infrastructure. This
-includes the normal CI jobs plus Claude's pull-request review and review-comment
-entry points; collaborator status is not an exception to runner isolation. A
-GitHub-hosted runner is a fresh, single-use VM per job with no workspace state
-carried over between runs, so a pull request cannot execute code on shared build
-infrastructure or exfiltrate anything durable.
+The workflows are `ci.yml`, `release.yml` and `release-remote.yml`.
 
-`ci.yml` declares workflow-level `permissions: { contents: read }`. Its fork PR
-jobs use only the default read-only `GITHUB_TOKEN`; an untrusted pull-request
-job must not reference a custom secret. The Claude review workflows retain their
-OAuth token only behind their explicit collaborator authorization gates, and do
-so on GitHub-hosted runners. No pull-request-reachable job may hold a
-repository-scoped write permission. `id-token: write` is the single accepted
-write scope, because it grants no repository access: it only lets the job mint an
-OIDC JWT for its own identity, which `anthropics/claude-code-action` exchanges
-for a short-lived app token.
-
-Persistent self-hosted jobs are limited to trusted `push`/`workflow_dispatch`
-events and never check out a pull-request ref. Pages deploys on
-`[self-hosted, Linux, X64, builder]`; the aggregate Local CI gate targets the
-development builder with `[self-hosted, Linux, X64, docker, builder,
-development]`. `pull_request_target` is not used anywhere in this repository's
-workflows and must never be combined with a persistent runner.
-Local CI executes the gate through `testing/ci/container-run.sh`, keeping the
-GTK/VTE toolchain in a repository-owned image and build outputs inside the
-disposable container rather than requiring desktop development packages on the
-generic builder host.
-Public CI runs the HTTP contract verifier in `testing/test_http_contract_docs.py` and the real-shell verifier in `testing/test_shell_integration.py`. Private runner-policy checks remain in the development repository.
+- **Pull requests from forks** run on a fresh GitHub-hosted runner (`ubuntu-latest`).
+- **Pull requests from this repository and pushes to `kmux`** run on the self-hosted runner
+  `onlyarag-taarof-x64`. The release jobs use the same runner. Issue #114 holds the
+  decision about hosted runners for these pull requests.
+- `ci.yml` has `contents: read` only. A pull request job must not use a custom secret or a
+  write permission.
+- `release.yml` and `release-remote.yml` start from a tag or by hand, never from a pull
+  request. `pull_request_target` is not used and must never run on a persistent runner.
 
 ## Pre-release checks
 
@@ -84,14 +65,9 @@ merely to collect that metadata.
 The tarball, checksum, and
 `taarof-linux-x86_64.tar.gz.intoto.jsonl` provenance bundle are a single
 required asset set. An unavailable attestation fails before artifact upload, and
-a tag release cannot publish without all three files. GitHub-native attestation
-for a private repository requires GitHub Enterprise and is currently unavailable
-for this organization, so the rehearsal is expected to stop at attestation
-until a human makes the privacy/platform decision. Do not substitute SLSA,
-Sigstore, or a public Rekor log: that could publish private repository identity.
-Changing repository visibility, upgrading to the eligible GitHub plan, or
-selecting another provenance service is outside this rehearsal and requires
-explicit human approval.
+a tag release cannot publish without all three files. This repository is public,
+so GitHub-native attestation works. Do not replace it with another provenance
+service without explicit approval.
 
 Only a `push` of a `v*` tag in `kombiz/taarof`
 unlocks the separate publication job. That job downloads the same named
@@ -99,21 +75,17 @@ artifact, re-verifies its checksum, and publishes its tarball, checksum, and the
 required provenance bundle. Creating or pushing that tag remains a human
 approval step.
 
-### Latest exact-head rehearsal attempt
+### Latest runs
 
-On August 22, 2026, the non-publishing workflow was dispatched for exact commit
-`2d3ff6679073148411bed6448bebc42d50f1879a` in
-[run 32603958112](https://github.com/Example-Org/Example-Repo/actions/runs/32603958112).
-GitHub rejected the `linux-tarball` job before any workflow step started because
-the account's Actions billing or spending limit needs attention. The
-`publish-github-release` job was skipped, no workflow artifact was created, and
-the repository still had no tags or GitHub Releases after the attempt.
+| Date | Kind | Commit | Result |
+| --- | --- | --- | --- |
+| 2026-11-07 | Rehearsal | `c3a159603645d581b559ef26ff72a2a06740d164` | [Passed](https://github.com/kombiz/taarof/actions/runs/42331206927). Nothing was published |
+| 2026-08-21 | Release `v0.1.0` | `d78297d6c3107bd0c7a9338bc5d739e49dc5b9fb` | [Passed](https://github.com/kombiz/taarof/actions/runs/32505700492) with all three files |
 
-This is exact-head failure evidence, not a successful rehearsal. EXAMPLE-163
-remains open until Actions can schedule the job and the required tarball,
-checksum, and provenance artifact can be inspected. Re-dispatch the same
-candidate SHA only while it remains the intended candidate; otherwise dispatch
-the new immutable candidate head and replace this evidence.
+A rehearsal skips `publish-github-release`. The action versions in that job were
+pinned after `v0.1.0`, so they first run for real on the next tag. Watch that job.
+If it fails, the checked files are still in the workflow artifact of the same run.
+Fix the cause and re-run only the failed job. Do not move the tag.
 
 ## Release-readiness sign-off
 
@@ -145,105 +117,15 @@ Not currently expected to ship as supported targets:
 - macOS
 - Windows
 
-### Historical manual validation (expired for release sign-off)
+### Sign-off for 0.2.0
 
-The April 9, 2026 validation below is useful coverage history, but it is not
-exact-head evidence for a current release candidate. Do not use it as release
-sign-off; complete and record the exact-head rehearsal above, then perform the
-current manual validation needed for the candidate.
+| What | Result | Date and revision |
+| --- | --- | --- |
+| Oversized Codex history (#35), virtual display | Passed. The control case showed the warning | 2026-12-29, installed `kmux` build `34331514e7fb` |
+| Sitting at a real desktop | Not done | |
+| Release rehearsal on the promoted commit | Not done | |
 
-Most recent manual end-to-end pass: April 9, 2026 (local Linux desktop session,
-isolated runtime/config/data dirs, GTK4 Broadway frontend, local socket API,
-local HTTP API, and a temporary local tmux server).
-
-Validated in that pass:
-
-- App launch under GTK4/libadwaita with a live window surface exposed through
-  Broadway
-- Sidebar `+ New tab` UI flow creating and selecting a new tab
-- Socket control flow for `rename-tab`, `open-pane`, `run-in-pane`,
-  `send-keys`, `get-text`, `switch-tab`, `close-pane`, and `close-tab`
-- Local tmux-backed tab creation through `create-tmux-tab`
-- Dashboard creation through `open-dashboard`
-- HTTP query API auth and query surfaces:
-  - unauthenticated `/api/v1/state` rejected with `401`
-  - `/health` returned `ok`
-  - authenticated `/api/v1/state`, `/api/v1/sessions`,
-    `/api/v1/workspaces`, `/api/v1/tabs`, `/api/v1/panes`, and
-    `/api/v1/events` returned valid payloads
-  - `/api/v1/events/ws` streamed live broadcast events with token auth
-  - `/api/v1/sessions` covered both named and unnamed/default
-    `session_name` payloads
-- Snapshot/event consistency across UI, socket, and HTTP surfaces
-
-Not explicitly validated in that pass:
-
-- Remote host and SSH-backed flows
-- Detached session attach/detach flows
-- Agent workspace automation
-- Saved view and workspace template UI flows through the palette/dialogs
-- Leader-mode shortcuts and the full keyboard shortcut matrix
-- Multi-workspace project/worktree workflows
-- Packaging install on a fresh machine beyond `validate-local-install.sh`
-
-Artifacts from that validation run were captured under `output/playwright/`.
-
-Additional automated coverage landed on April 12, 2026:
-
-- Persisted saved views now round-trip through config storage and appear in the
-  read-only `query-state` snapshot with their effective limits.
-- Persisted tab/workspace templates now round-trip through config storage and
-  appear in the read-only `query-state` snapshot with lightweight summaries.
-- Runtime smoke coverage exercises the socket query path with seeded saved
-  views/templates so headless release validation can verify persistence without
-  relying on Broadway UI automation.
-- Runtime smoke coverage now exercises the headless socket detach/attach
-  round-trip, proving that `detach-pane`, `list-detached`, `query-state`, and
-  `attach-session` agree on detached-session state without relying on a live
-  tmux server or a realized GTK window.
-- HTTP route coverage now exercises the tmux pane-attach websocket against a
-  live Axum server, proving that idle panes keep their initial ANSI snapshot on
-  the first poll and that same-`pane_id` reattach flows retarget the existing
-  socket when the backing tmux session/host changes.
-- Runtime smoke coverage now seeds remote SSH/tmux pane metadata and verifies
-  that `query-state` serializes `cwd_host`, `remote_shell`, and `tmux_host`
-  using the documented field names.
-- Host parser coverage now locks the remote probe payload contract, including
-  explicit tmux session counts, `nproc`-based CPU percentages, and malformed
-  payload rejection.
-- Runtime smoke coverage now round-trips a multi-workspace session through disk
-  state, proving that active workspace selection, per-workspace active tabs,
-  worktree metadata, detached sessions, and the background section state
-  survive restore.
-- Socket unit coverage now includes a headless `agent-workspace` harness that
-  exercises repo resolution, worktree creation, workspace metadata, reuse of
-  the existing worktree workspace, `query-state` visibility, and non-destructive
-  cleanup in `cargo test`.
-- Keybinding unit coverage now freezes the default release shortcut matrix,
-  duplicate-trigger invariants, and terminal-scoped pane action bindings so
-  accidental contract drift fails fast in `cargo test`.
-- `testing/test-agent-workspace.sh` now exercises the live `agent-workspace`
-  socket flow against a running taarof instance, including worktree creation,
-  workspace visibility in `query-state`, startup command execution, reuse of
-  the existing workspace, and non-destructive cleanup when the tab is closed.
-
-### Resolved cleanup
-
-- Clickable URL regexes are now compiled with the VTE-required multiline flag,
-  which removes the `vte_terminal_match_add_regex(...)` runtime warning and
-  keeps plain `http(s)` URL matching registered for desktop terminals.
-
-### Release recommendation
-
-The current build is a reasonable release candidate if the intended scope is:
-
-- Local Linux desktop usage
-- Core terminal workspace flows
-- Local tmux integration
-- Local socket and HTTP query/control surfaces
-
-Do not describe the release as fully validated across the entire feature set
-until the unvalidated areas above have been exercised.
+The last full manual pass was in April 2026. It does not count for this release.
 
 ## Release steps
 
@@ -252,13 +134,14 @@ until the unvalidated areas above have been exercised.
 2. Run the pre-release checks locally on a Linux machine.
 3. Complete a manual release-readiness sign-off and update the section above
    with the current validation date, scope, and known issues.
-4. Update the version in `taarof-app/Cargo.toml` and `wasm-sidebar/Cargo.toml` if
-   the release changes published versions.
+4. Check the version. `taarof-app/Cargo.toml`, `CLI_VERSION` in `taarof-cli/taarof`
+   and `taarof-web/package.json` change together. The crates `agent-launcher`,
+   `agent-session-core`, `taarof-remote` and `wasm-sidebar` have their own versions.
 5. Check out `main` at the promoted commit and create an annotated tag there,
-   for example `git tag -a v0.1.0 -m "taarof v0.1.0"`. `release.yml` matches any
+   for example `git tag -a v0.2.0 -m "taarof v0.2.0"`. `release.yml` matches any
    `v*` tag regardless of the branch it points at, so a tag cut from `kmux` or a
    task branch publishes a real GitHub Release from unpromoted code.
-6. Push the tag with `git push origin v0.1.0`.
+6. Push the tag with `git push origin v0.2.0`.
 7. Confirm the `Release` workflow creates the GitHub Release and uploads:
   - `taarof-linux-x86_64.tar.gz`
   - `taarof-linux-x86_64.tar.gz.sha256`
@@ -278,7 +161,7 @@ mise pin.
 
 - `.github/workflows/release.yml` permits non-publishing exact-commit rehearsals
   through `workflow_dispatch` in `kombiz/taarof`.
-  Only a `v*` tag push in one of those approved repositories unlocks the
+  Only a `v*` tag push in that repository unlocks the
   publication job.
 - The workflow builds the `taarof-app` release binary, re-emits its exact
   artifact-provenance sidecar, builds the `taarof-web` bundle, and then runs
