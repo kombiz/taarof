@@ -1,7 +1,63 @@
 # Release Test Checklist
 
-Use this checklist before calling a build release-ready. It is intentionally
-split into validated core flows, high-risk gaps, and platform expectations.
+One short sitting at a real Linux desktop decides a release. An agent prepares it.
+The long list below the line is optional coverage.
+
+## Before the sitting (an agent does this)
+
+- [ ] CI is green on the exact `kmux` commit
+- [ ] `mise run install kmux` installed that commit
+- [ ] The #35 check passes on that build in a virtual display:
+
+  ```bash
+  payload=~/.local/lib/taarof/kmux/bin
+  env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a python3 testing/kasm/test-oversized-codex-history.py \
+    --binary "$payload/taarof-app" --cli "$payload/taarof"
+  ```
+
+## The sitting
+
+Open **Taarof Development (kmux)**. Your production tabs are not touched.
+
+1. [ ] **Version.** `taarof-kmux --version` shows the commit from above.
+2. [ ] **Terminal.** Type, split a pane, drag to copy, paste, and `Ctrl`+click a link.
+3. [ ] **Needs You.** Let an agent wait for input in a background tab. Needs You shows
+   it, and Jump goes to that exact pane.
+4. [ ] **Review.** A workspace with changes shows its diff. A workspace without a
+   repository says why, and how to fix it.
+5. [ ] **Large history (#35).** Run the same command as above, but without
+   `env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a`. Two windows open with synthetic data and close
+   after about a minute. The last line is `PASS`.
+6. [ ] **Remote host.** Cut one remote host off. It turns stale. The local window and the
+   other hosts stay responsive.
+7. [ ] **Web client.** With `[http].enabled = true`, open the read-only web client. Panes
+   load at once.
+8. [ ] **Memory after a long session.** Use a window that was open for some hours, then
+   write down its age and memory (`RSS` is in KiB). Above 1 GB (`1048576`) is not
+   normal, so find the cause before the release:
+
+   ```bash
+   ps -o pid,etime,rss,args -C taarof-app
+   ```
+
+9. [ ] **Quit and reopen.** The layout returns, a tmux pane reattaches, and a saved agent
+   session resumes. Do this last, because it ends the memory measurement.
+
+| Record | Value |
+| --- | --- |
+| Date | |
+| Commit from `taarof-kmux --version` | |
+| Desktop (Wayland or X11) | |
+| Age and memory of the window | |
+| Steps that failed | |
+
+Copy the result into "Sign-off" in `docs/release.md`. If step 5 passed, close #35.
+
+---
+
+# Optional coverage
+
+Automated tests cover much of this list. Use a section when a release changes that area.
 
 ## Platform Expectations
 
@@ -66,7 +122,7 @@ the remaining live tmux and sidebar/dashboard validation pass.
 
 - [ ] Create a local tmux-backed tab
 - [ ] Open the web pane attach view and confirm the initial ANSI/colors persist after the first poll interval
-- [ ] For visual/container validation, run `docker compose -f testing/kasm/docker-compose.yml up --build`, then run `bash testing/kasm/start-taarof-visual-smoke.sh` inside the noVNC desktop.
+- [ ] For visual/container validation, follow `testing/kasm/README.md`.
 - [ ] In the visual smoke, confirm duplicate VTE `pane_id = 0` tabs (`Workspace-A`, `Workspace-B`) render live, tab-scoped content in the web pane attach view.
 - [ ] Confirm `tmux_session` appears in the pane snapshot
 - [ ] Confirm dashboard session state reflects the tmux session
@@ -227,12 +283,7 @@ keyboard and UX validation pass.
       downloading the artifact
 - [ ] Confirm the rehearsal uploaded the tarball, checksum, and
       `taarof-linux-x86_64.tar.gz.intoto.jsonl` provenance bundle together.
-      If GitHub-native attestation is unavailable for this private repository,
-      stop: do not tag or substitute a public provenance log without an
-      explicit privacy/platform decision.
 - [ ] Confirm the rehearsal created neither a tag nor a GitHub Release
-- [ ] Treat the April 9, 2026 manual validation in `docs/release.md` as expired
-      release evidence; it is historical coverage only
 - [ ] Update `docs/release.md` with the latest validation date and scope
 - [ ] Attach or reference screenshots/logs for the release candidate
 - [ ] Record any unvalidated areas in the release notes

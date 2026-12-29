@@ -86,9 +86,9 @@ p.chmod(0o755)
         self.git(self.remote, "add", ".")
         self.git(self.remote, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
 
-    def install(self, name):
+    def install(self, name, revision=None):
         with patch.object(channel, "REMOTES", {str(self.remote)}), patch.object(channel.shutil, "which", return_value=None):
-            channel.install(self.repo, name, self.prefix, self.cache)
+            channel.install(self.repo, name, self.prefix, self.cache, revision)
 
     def launch(self, name, *args):
         env = dict(os.environ, TAAROF_SESSION="inherited-wrong-target", TAAROF_SOCK="/wrong.sock")
@@ -119,6 +119,37 @@ p.chmod(0o755)
         for name, sha in (("main", self.main_sha), ("kmux", self.kmux_sha)):
             manifest = json.loads((self.prefix / f"lib/taarof/{name}/share/taarof/install-manifest.json").read_text())
             self.assertEqual(manifest["source_revision"], sha)
+
+    def test_rollback_installs_an_older_tag_without_the_newer_agent(self):
+        self.git(self.remote, "tag", "v0.1.0", self.main_sha)
+        self.git(self.remote, "checkout", "-q", "main")
+        self.put("channel", "main two")
+        self.put("agent-launcher/Cargo.toml", "# fixture\n")
+        installer = (self.remote / "packaging/linux/install-local.sh").read_text()
+        self.put("packaging/linux/install-local.sh", installer
+                 + 'cp "$TAAROF_INSTALL_BINARY" "$1/bin/agent"\nprintf new > "$1/share/taarof/bundle-manifest.json"\n')
+        self.commit()
+        self.install("main")
+        self.assertEqual(self.launch("taarof-app")["channel"], "main two")
+        self.assertTrue((self.prefix / "bin/agent").exists())
+
+        self.install("main", "v0.1.0")
+        self.assertEqual(self.launch("taarof-app")["channel"], "main")
+        payload = self.prefix / "lib/taarof/main"
+        manifest = json.loads((payload / "share/taarof/install-manifest.json").read_text())
+        self.assertEqual(manifest["source_revision"], self.main_sha)
+        for leftover in (self.prefix / "bin/agent", payload / "bin/agent", payload / "share/taarof/bundle-manifest.json"):
+            self.assertFalse(leftover.exists(), leftover)
+
+        # Without --revision the channel goes forward again.
+        self.install("main")
+        self.assertEqual(self.launch("taarof-app")["channel"], "main two")
+
+    def test_revision_must_be_published_on_the_selected_channel(self):
+        for revision in (self.kmux_sha, "no-such-tag", "--help"):
+            with self.assertRaisesRegex(RuntimeError, "not a commit or tag"):
+                self.install("main", revision)
+        self.assertFalse(self.prefix.exists())
 
     def test_private_remote_is_rejected_before_fetch(self):
         with self.assertRaisesRegex(RuntimeError, "public"):
