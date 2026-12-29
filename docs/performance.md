@@ -147,6 +147,9 @@ file. It never touches the app.
 - **The curve:** `python3 testing/record-app-memory.py report memory.csv` prints a table and the
   growth in the second half. Report the table, not only the last number.
 
+The [first five-hour record](performance-baselines/37745cd-memory-contention.md) shows growth
+from closed tabs. It also holds the checkpoint numbers from the section above.
+
 ## Application runtime baseline
 
 The current synthetic harness does not measure input-to-paint latency, GTK
