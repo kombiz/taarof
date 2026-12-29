@@ -121,7 +121,8 @@ Not currently expected to ship as supported targets:
 
 | What | Result | Date and revision |
 | --- | --- | --- |
-| Oversized Codex history (#35), virtual display | Passed. The control case showed the warning | 2026-12-29, installed `kmux` build `34331514e7fb` |
+| Oversized Codex history (#35), virtual display | [Passed](https://github.com/kombiz/taarof/actions/runs/52444252106). The control case showed the warning | 2026-12-29, 0.2.0 candidate `8f517554a9f4` |
+| Rollback from the newest `main` to `v0.1.0`, real build | [Passed](https://github.com/kombiz/taarof/actions/runs/52444252106). The newer `agent` launcher was removed | 2026-12-29, installer from `8f517554a9f4` |
 | Sitting at a real desktop | Not done | |
 | Release rehearsal on the promoted commit | Not done | |
 

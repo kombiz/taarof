@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Real-GTK check for issue 35: a large Codex history must not look like a failure.
 
-Run it at a desktop, or under ``dbus-run-session xvfb-run``. The app gets a
+Run it at a desktop, or hidden with
+``env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a``. The app gets a
 private HOME and session name, an inert process named ``codex`` and synthetic
 rollout files. It never reads your own history or your saved tabs.
 
@@ -60,7 +61,7 @@ def write_rollout(home: Path, project: Path, case: str) -> None:
 
 
 def run_case(binary: Path, cli: Path, case: str) -> dict:
-    with tempfile.TemporaryDirectory(prefix="taarof-35-") as temp:
+    with tempfile.TemporaryDirectory(prefix="t35-") as temp:
         root = Path(temp)
         home, runtime, project = root / "home", root / "run", root / "project"
         for path in (home / ".config/taarof", home / ".config/ghostty", runtime, project):

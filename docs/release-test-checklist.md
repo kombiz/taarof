@@ -11,7 +11,7 @@ The long list below the line is optional coverage.
 
   ```bash
   payload=~/.local/lib/taarof/kmux/bin
-  dbus-run-session -- xvfb-run -a python3 testing/kasm/test-oversized-codex-history.py \
+  env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a python3 testing/kasm/test-oversized-codex-history.py \
     --binary "$payload/taarof-app" --cli "$payload/taarof"
   ```
 
@@ -26,7 +26,7 @@ Open **Taarof Development (kmux)**. Your production tabs are not touched.
 4. [ ] **Review.** A workspace with changes shows its diff. A workspace without a
    repository says why, and how to fix it.
 5. [ ] **Large history (#35).** Run the same command as above, but without
-   `dbus-run-session -- xvfb-run -a`. Two windows open with synthetic data and close
+   `env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a`. Two windows open with synthetic data and close
    after about a minute. The last line is `PASS`.
 6. [ ] **Remote host.** Cut one remote host off. It turns stale. The local window and the
    other hosts stay responsive.
