@@ -75,6 +75,8 @@ checks artifact provenance, and installs only that channel. Your working branch
 and uncommitted changes are preserved. Internet access and the native build
 dependencies are required. The command is available from checkouts containing
 this installer; it can build older `main` revisions that predate the task.
+`mise run install main --revision v0.1.0` installs an older tag or commit of the
+channel. See "Rollback" in [RUNBOOK.md](../RUNBOOK.md#rollback).
 
 The default prefix is `~/.local`; for example,
 `mise run install kmux --prefix /absolute/path` changes it. The channels have

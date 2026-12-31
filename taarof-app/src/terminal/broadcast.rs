@@ -1043,7 +1043,7 @@ pub(super) fn connect_broadcast_input(terminal: &vte::Terminal, state: &Rc<RefCe
     let broadcast_controller = gtk::EventControllerKey::new();
     {
         let state = state.clone();
-        let terminal = terminal.clone();
+        let terminal = terminal.downgrade();
         broadcast_controller.connect_key_pressed(move |_ctrl, key, code, mods| {
             if state.borrow().broadcast_scope().is_none() {
                 return glib::Propagation::Proceed;
@@ -1052,6 +1052,9 @@ pub(super) fn connect_broadcast_input(terminal: &vte::Terminal, state: &Rc<RefCe
                 return glib::Propagation::Proceed;
             }
             let Some(bytes) = encode_broadcast_key_input(key, mods) else {
+                return glib::Propagation::Proceed;
+            };
+            let Some(terminal) = terminal.upgrade() else {
                 return glib::Propagation::Proceed;
             };
             forward_broadcast_bytes(broadcast_peer_terminals(&state, &terminal), &bytes);

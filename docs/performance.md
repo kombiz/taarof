@@ -114,6 +114,42 @@ For the distinct paused-native case run
 See [checkpoint scope and renderer checks](terminal-checkpoints.md) for limits
 and differential coverage.
 
+## Checkpoints during live output
+
+A browser that connects again needs a checkpoint of the screen. The broker builds
+it under the lock that the pane's output also needs. This workload measures the
+cost while the pane prints:
+
+```sh
+cargo build --locked --release --manifest-path taarof-app/Cargo.toml --example performance_harness --features harness
+for readers in 0 1 4 16; do
+  taarof-app/target/release/examples/performance_harness checkpoint-contention "$readers"
+done
+```
+
+One pane echoes 640 blocks of 8 KiB, one every 8 ms. Each reader takes a bounded
+checkpoint every 100 ms. Sixteen is the limit for browsers on one pane. The fixture
+compares every byte. `block_roundtrip_ns` is the time from sending a block to
+reading its last byte. `checkpoint_ns` includes the wait for the lock. Compare
+the run with 0 readers with the others from the same host.
+
+## Memory over hours and days
+
+`testing/record-app-memory.py` reads `/proc` once a minute and appends to a CSV
+file. It never touches the app.
+
+- **Your own window, for days:** `python3 testing/record-app-memory.py watch --pid PID --output memory.csv`.
+  It stops when the app ends.
+- **An isolated app, without a person:** the `soak` command starts the app with a private
+  home, keeps eight panes busy, and opens and closes one tab for each sample. Start it with
+  `env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a`. Without `env -u`, the window
+  opens on your real Wayland desktop.
+- **The curve:** `python3 testing/record-app-memory.py report memory.csv` prints a table and the
+  growth in the second half. Report the table, not only the last number.
+
+The [first five-hour record](performance-baselines/37745cd-memory-contention.md) shows growth
+from closed tabs. It also holds the checkpoint numbers from the section above.
+
 ## Application runtime baseline
 
 The current synthetic harness does not measure input-to-paint latency, GTK

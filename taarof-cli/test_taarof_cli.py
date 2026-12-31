@@ -13,6 +13,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 
+# The CLI defaults --session from TAAROF_SESSION, and these tests run from
+# inside taarof terminals that export it. Start every test from the unnamed
+# session; tests that exercise the default set it explicitly.
+os.environ.pop("TAAROF_SESSION", None)
+
+
 def load_cli_module():
     cli_path = Path(__file__).with_name("taarof")
     loader = importlib.machinery.SourceFileLoader("taarof_cli_under_test", str(cli_path))
@@ -105,6 +111,98 @@ class HttpAuthTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertEqual(calls, [("/api/v1/runtime-identity", None)])
+
+    def test_session_defaults_to_taarof_session_like_the_app(self) -> None:
+        # The app publishes a named-session registry whenever TAAROF_SESSION is
+        # set, and exports it to its terminals; the CLI must resolve the same one.
+        cli = load_cli_module()
+        calls = []
+
+        def fake_http_get(path, session=None):
+            calls.append((path, session))
+            return {"ok": True, "data": {}}
+
+        with (
+            patch.dict(os.environ, {"TAAROF_SESSION": "dev"}, clear=True),
+            patch.object(cli, "http_get", fake_http_get),
+            patch.object(cli, "_emit"),
+        ):
+            self.assertEqual(cli.main(["runtime-identity"]), 0)
+            self.assertEqual(cli.main(["--session", "other", "runtime-identity"]), 0)
+            self.assertEqual(cli.main(["--session", "", "runtime-identity"]), 0)
+        with (
+            patch.dict(os.environ, {"TAAROF_SESSION": "   "}, clear=True),
+            patch.object(cli, "http_get", fake_http_get),
+            patch.object(cli, "_emit"),
+        ):
+            self.assertEqual(cli.main(["runtime-identity"]), 0)
+
+        self.assertEqual(calls, [
+            ("/api/v1/runtime-identity", "dev"),
+            ("/api/v1/runtime-identity", "other"),
+            ("/api/v1/runtime-identity", ""),
+            ("/api/v1/runtime-identity", None),
+        ])
+
+    def test_missing_unnamed_registry_points_at_named_sessions(self) -> None:
+        cli = load_cli_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime_dir = Path(tmp)
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmp}, clear=True):
+                with self.assertRaisesRegex(SystemExit, "TAAROF_SOCK"):
+                    cli._registry_data(None)
+                (runtime_dir / f"taarof-current-{cli._session_storage_key('dev')}.json").write_text("{}")
+                for unnamed in (None, "", "   "):
+                    with self.assertRaisesRegex(SystemExit, "1 named-session registry found in .*--session NAME"):
+                        cli._registry_data(unnamed)
+                    record, _facts = cli.check_app_registry(unnamed)
+                    self.assertEqual(record["status"], "error")
+                    self.assertRegex(
+                        record["detail"],
+                        "1 named-session registry found in .*--session NAME",
+                    )
+
+    def test_version_report_defaults_to_taarof_session(self) -> None:
+        cli = load_cli_module()
+        seen = []
+        with (
+            patch.dict(os.environ, {"TAAROF_SESSION": "dev"}, clear=True),
+            patch.object(cli, "build_version_report", lambda s: seen.append(s) or {}),
+            patch.object(cli, "_emit"),
+        ):
+            self.assertEqual(cli.main(["--version"]), 0)
+            self.assertEqual(cli.main(["--session", "other", "--version"]), 0)
+            self.assertEqual(cli.main(["--session", "", "--version"]), 0)
+            self.assertEqual(cli.main(["--session=", "--version"]), 0)
+        self.assertEqual(seen, ["dev", "other", "", ""])
+
+    def test_version_report_explicit_empty_session_reads_unnamed_registry(self) -> None:
+        cli = load_cli_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime_dir = Path(tmp)
+            (runtime_dir / "taarof-current.json").write_text(
+                json.dumps({"identity": {"app_version": "0.1.0-unnamed"}}),
+                encoding="utf-8",
+            )
+            (runtime_dir / f"taarof-current-{cli._session_storage_key('dev')}.json").write_text(
+                json.dumps({"identity": {"app_version": "0.2.0-dev"}}),
+                encoding="utf-8",
+            )
+            emitted = []
+            with (
+                patch.dict(
+                    os.environ,
+                    {"XDG_RUNTIME_DIR": tmp, "TAAROF_SESSION": "dev"},
+                    clear=True,
+                ),
+                patch.object(cli, "_emit", lambda report, _pretty: emitted.append(report)),
+            ):
+                self.assertEqual(cli.main(["--version"]), 0)
+                self.assertEqual(cli.main(["--session", "", "--version"]), 0)
+        self.assertEqual(
+            [report["identity"]["app_version"] for report in emitted],
+            ["0.2.0-dev", "0.1.0-unnamed"],
+        )
 
 
 class HistoryTests(unittest.TestCase):
@@ -1261,6 +1359,26 @@ class WorkReportingTests(unittest.TestCase):
             )
         self.assertEqual(calls[0][1], "dev")
 
+    def test_work_report_ignores_taarof_session_default_in_favor_of_context(self) -> None:
+        cli = load_cli_module()
+        calls = []
+
+        def fake_socket_send(message, session=None):
+            calls.append((message, session))
+            return {"ok": True}
+
+        with (
+            patch.dict(
+                os.environ,
+                {**self.CONTEXT, "TAAROF_SESSION": "other", "TAAROF_WORK_SESSION": "dev"},
+                clear=True,
+            ),
+            patch.object(cli, "socket_send", fake_socket_send),
+            patch.object(cli, "_emit"),
+        ):
+            self.assertEqual(cli.main(["work-report", "progress"]), 0)
+        self.assertEqual(calls[0][1], "dev")
+
     def test_work_report_stops_when_context_is_missing(self) -> None:
         cli = load_cli_module()
         with patch.dict(os.environ, {}, clear=True):
@@ -1323,6 +1441,12 @@ class WorkReportingTests(unittest.TestCase):
     def test_work_context_requires_session_and_positive_numeric_ids(self) -> None:
         cli = load_cli_module()
         with self.assertRaisesRegex(SystemExit, "requires explicit --session"):
+            cli.main(["work-context", "--tab", "17", "--pane", "3", "--shell"])
+        # The TAAROF_SESSION default must not stand in for a deliberate choice.
+        with (
+            patch.dict(os.environ, {"TAAROF_SESSION": "dev"}),
+            self.assertRaisesRegex(SystemExit, "requires explicit --session"),
+        ):
             cli.main(["work-context", "--tab", "17", "--pane", "3", "--shell"])
         for bad in ("current", "Shell", "0", "-1"):
             with self.assertRaises(SystemExit):
@@ -1694,6 +1818,29 @@ cwd = "{cwd}"
                 "tmux", "new-session", "-d", "-s", session, "-c", cwd,
             ],
         )
+
+    def test_ssh_tmux_ensure_ends_ssh_options_before_host(self) -> None:
+        cli = load_cli_module()
+        captured: list[list[str]] = []
+
+        def fake_run(argv, **kwargs):
+            captured.append(argv)
+            return cli.subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with patch.object(cli.subprocess, "run", side_effect=fake_run):
+            step = cli._ssh_tmux_ensure(
+                "remote.example", "dev-session", "/srv/repo", dry_run=False
+            )
+
+        self.assertEqual(len(captured), 1)
+        argv = captured[0]
+        self.assertEqual(argv[0], "ssh")
+        host_index = argv.index("remote.example")
+        self.assertGreater(host_index, 0)
+        self.assertEqual(argv[host_index - 1], "--")
+        self.assertEqual(argv[host_index + 1], step["command"])
+        self.assertEqual(step["action"], "ensured")
+        self.assertEqual(step["exit_code"], 0)
 
 
 class AgentLsRenderTests(unittest.TestCase):

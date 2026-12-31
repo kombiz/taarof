@@ -20,6 +20,8 @@ const ROWS: u16 = 24;
 const BLOCK: usize = 8192;
 const ROUNDS: usize = 640;
 const PERIOD: Duration = Duration::from_millis(8);
+const CHECKPOINT_BYTES: usize = 256 * 1024;
+const CHECKPOINT_PAUSE: Duration = Duration::from_millis(100);
 const TIMEOUT: Duration = Duration::from_secs(5);
 const READY: &[u8] = b"READY\r\n";
 const MARKER: &[u8] = b"\x1b[1;32mreplayed after gap\x1b[0m\r\n";
@@ -147,6 +149,66 @@ pub fn run(count: usize) -> Value {
         .build()
         .unwrap()
         .block_on(profile(count))
+}
+
+/// One pane with live output while `readers` threads take the same bounded
+/// checkpoint that a reconnecting browser needs. Every reader waits 100 ms
+/// between two checkpoints, which is far more often than real reconnects.
+pub fn contention(readers: usize) -> Value {
+    let pane = Pane::spawn();
+    let running = std::sync::atomic::AtomicBool::new(true);
+    let mut echo_ns = Vec::with_capacity(ROUNDS);
+    let mut digest = Sha256::new();
+    let mut elapsed_ns = 0;
+    let mut checkpoint_ns: Vec<u128> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..readers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut taken = Vec::new();
+                    while running.load(std::sync::atomic::Ordering::Relaxed) {
+                        let start = Instant::now();
+                        pane.broker.bounded_checkpoint(CHECKPOINT_BYTES).unwrap();
+                        taken.push(start.elapsed().as_nanos());
+                        std::thread::sleep(CHECKPOINT_PAUSE);
+                    }
+                    taken
+                })
+            })
+            .collect();
+        let start = Instant::now();
+        for round in 0..ROUNDS {
+            let bytes = block(0, round);
+            let sent = Instant::now();
+            pane.send(&bytes);
+            pane.expect_native(&bytes);
+            echo_ns.push(sent.elapsed().as_nanos());
+            digest.update(&bytes);
+            let due = start + PERIOD * (round as u32 + 1);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+        elapsed_ns = start.elapsed().as_nanos();
+        running.store(false, std::sync::atomic::Ordering::Relaxed);
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    echo_ns.sort_unstable();
+    checkpoint_ns.sort_unstable();
+    let at = |sorted: &[u128], percent: usize| {
+        sorted
+            .get((sorted.len() * percent / 100).min(sorted.len().saturating_sub(1)))
+            .copied()
+    };
+    json!({
+        "workload": "checkpoint-contention", "fixture": "pty-contention-v1", "readers": readers,
+        "rounds": ROUNDS, "block_bytes": BLOCK, "period_ms": PERIOD.as_millis(),
+        "pause_ms": CHECKPOINT_PAUSE.as_millis(), "elapsed_ns": elapsed_ns,
+        "native_sha256": format!("{:x}", digest.finalize()),
+        "block_roundtrip_ns": {"median": at(&echo_ns, 50), "p99": at(&echo_ns, 99), "max": echo_ns.last()},
+        "checkpoints": checkpoint_ns.len(),
+        "checkpoint_ns": {"median": at(&checkpoint_ns, 50), "p99": at(&checkpoint_ns, 99), "max": checkpoint_ns.last()},
+    })
 }
 
 async fn profile(count: usize) -> Value {

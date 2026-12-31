@@ -103,7 +103,27 @@ def publish_launchers(prefix: Path, payload: Path, channel: str) -> None:
         run("update-desktop-database", str(desktop.parent), cwd=prefix)
 
 
-def install(root: Path, channel: str, prefix: Path, cache: Path) -> None:
+def select_revision(root: Path, remote_ref: str, requested: str | None) -> str:
+    """Pin the branch head, or an older commit or tag that the branch published."""
+    if requested is None:
+        return git(root, "rev-parse", remote_ref + "^{commit}")
+    found = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "--end-of-options", requested + "^{commit}"],
+                           cwd=root, text=True, stdout=subprocess.PIPE)
+    revision = found.stdout.strip()
+    if found.returncode or subprocess.run(["git", "merge-base", "--is-ancestor", revision, remote_ref], cwd=root).returncode:
+        raise RuntimeError(f"{requested} is not a commit or tag on {remote_ref}")
+    return revision
+
+
+def remove_newer_agent(prefix: Path, payload: Path, channel: str) -> None:
+    """Older revisions have no agent launcher, and their installer leaves a newer one behind."""
+    (payload / "share/taarof/bundle-manifest.json").unlink(missing_ok=True)
+    if (payload / "bin/agent").exists():
+        (payload / "bin/agent").unlink()
+        (prefix / "bin" / ("agent-kmux" if channel == "kmux" else "agent")).unlink(missing_ok=True)
+
+
+def install(root: Path, channel: str, prefix: Path, cache: Path, requested: str | None = None) -> None:
     if git(root, "remote", "get-url", "origin") not in REMOTES:
         raise RuntimeError(f"origin must be the public {REPOSITORY}")
     cache.mkdir(parents=True, exist_ok=True)
@@ -112,7 +132,7 @@ def install(root: Path, channel: str, prefix: Path, cache: Path) -> None:
         fcntl.flock(lock, fcntl.LOCK_EX)
         remote_ref = f"refs/remotes/origin/{channel}"
         run("git", "fetch", "origin", f"refs/heads/{channel}:{remote_ref}", cwd=root)
-        revision = git(root, "rev-parse", remote_ref + "^{commit}")
+        revision = select_revision(root, remote_ref, requested)
         print(f"Installing {REPOSITORY} {channel} at {revision}", flush=True)
         scratch = Path(tempfile.mkdtemp(prefix=f"{channel}-", dir=cache))
         source = scratch / "source"
@@ -135,6 +155,8 @@ def install(root: Path, channel: str, prefix: Path, cache: Path) -> None:
             env["TAAROF_INSTALL_PROVENANCE"] = str(binary) + ".provenance.json"
             env["TAAROF_INSTALL_AGENT_BINARY"] = str(binary.parent / "agent")
             run("bash", "packaging/linux/install-local.sh", str(payload), cwd=source, env=env)
+            if not (source / "agent-launcher/Cargo.toml").exists():
+                remove_newer_agent(prefix, payload, channel)
             publish_launchers(prefix, payload, channel)
             print(f"Installed {channel}: {prefix / 'bin' / ('taarof-app-kmux' if channel == 'kmux' else 'taarof-app')}")
             print("The running app was not restarted. Launch the installed channel when ready.")
@@ -151,11 +173,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("channel", nargs="?", choices=("main", "kmux"), default="main")
     parser.add_argument("--prefix", type=Path, default=Path.home() / ".local")
+    parser.add_argument("--revision", help="older commit or tag on the channel branch, for a rollback (default: branch head)")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     # Outside the repository and separate from the user's working trees.
     cache = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "taarof-install"
-    install(root, args.channel, args.prefix.expanduser().resolve(), cache.resolve())
+    install(root, args.channel, args.prefix.expanduser().resolve(), cache.resolve(), args.revision)
 
 
 if __name__ == "__main__":

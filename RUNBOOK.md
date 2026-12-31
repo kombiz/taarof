@@ -19,7 +19,9 @@ Operational guide for `taarof`.
 | Run in development | `mise run dev` (or `cargo run --manifest-path taarof-app/Cargo.toml`) |
 | Build release binary | `mise run build` (or `cargo build --release --manifest-path taarof-app/Cargo.toml`) |
 | Launch built binary | `./taarof-app/target/release/taarof-app` |
-| Build and install this checkout | `mise run install` |
+| Install the newest `main` or `kmux` | `mise run install` or `mise run install kmux` |
+| Install an older revision | `mise run install main --revision <tag or commit>` |
+| Build and install this checkout | `mise run install:checkout /absolute/prefix` |
 | Install already-built desktop assets | `bash packaging/linux/install-local.sh` |
 | Apply config changes | `config.toml` validates and reloads supported consumers live; restart only after changing startup-owned services or companion files |
 
@@ -210,12 +212,27 @@ Back up these files before risky changes or local experiments:
 
 ### Source/build rollback
 
-1. Check out the desired git revision or tag.
-2. Rebuild and reinstall with `mise run install`, which also rebuilds the web
-   bundle, if you use the local desktop bundle.
-3. Without mise, run the commands under "Without `mise`" in the "Source
-   checkout" section of `docs/setup.md`. `install-local.sh` also needs the
-   release `agent` binary and the built web bundle, not only `taarof-app`.
+Run this from any checkout that has the `--revision` option. It does not matter
+which branch is checked out.
+
+1. Install the older revision. It must be a commit or tag on that branch.
+
+   ```bash
+   mise run install main --revision v0.1.0
+   ```
+
+2. Quit and reopen Taarof. Then check the revision with `taarof --version`.
+3. To go forward again, run `mise run install`.
+
+The rollback replaces only that channel. A revision without the `agent` launcher
+also removes the newer launcher. Versions 0.1.0 and 0.2.0 read the same session
+format (version 2) and history schema (version 3). An older app ignores session
+fields that it does not know and drops them at its next save, so back up
+`session*.json` first.
+
+**Without a build:** use the tarball of an older release. See "Install from a
+GitHub release tarball" in `README.md`. That installer writes the programs
+directly to `~/.local/bin` and replaces the `main` launchers there.
 
 ## Troubleshooting map
 

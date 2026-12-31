@@ -334,12 +334,17 @@ fn setup_url_regex_matching(terminal: &vte::Terminal) {
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
 
-    let term_for_click = terminal.clone();
+    // The terminal owns its controllers. A strong reference back would keep a
+    // closed terminal, its scrollback and its open file alive (#135).
+    let term_for_click = terminal.downgrade();
     click.connect_pressed(move |gesture, n_press, x, y| {
         // Only handle single clicks
         if n_press != 1 {
             return;
         }
+        let Some(term_for_click) = term_for_click.upgrade() else {
+            return;
+        };
 
         // Check if Ctrl is held (standard modifier for opening URLs)
         let current_event = gesture.current_event();
@@ -380,7 +385,7 @@ fn setup_url_regex_matching(terminal: &vte::Terminal) {
     // last link token/location while the pointer remains over it so normal
     // motion within a token does not repeat filesystem metadata calls.
     let motion = gtk::EventControllerMotion::new();
-    let term_for_motion = terminal.clone();
+    let term_for_motion = terminal.downgrade();
     let last_link_hover = Rc::new(RefCell::new(
         None::<(String, Option<String>, Option<String>, Option<&'static str>)>,
     ));
@@ -389,6 +394,9 @@ fn setup_url_regex_matching(terminal: &vte::Terminal) {
         let last_link_hover = last_link_hover.clone();
         let cursor_update_generation = cursor_update_generation.clone();
         motion.connect_motion(move |_, x, y| {
+            let Some(term_for_motion) = term_for_motion.upgrade() else {
+                return;
+            };
             let cursor_name = if let Some(uri) = term_for_motion.check_hyperlink_at(x, y) {
                 last_link_hover.borrow_mut().take();
                 terminal_hyperlink_hover_cursor_name(&uri)
@@ -437,11 +445,13 @@ fn setup_url_regex_matching(terminal: &vte::Terminal) {
             });
         });
     }
-    let term_for_leave = terminal.clone();
+    let term_for_leave = terminal.downgrade();
     motion.connect_leave(move |_| {
         cursor_update_generation.set(cursor_update_generation.get().wrapping_add(1));
         last_link_hover.borrow_mut().take();
-        term_for_leave.set_cursor_from_name(None);
+        if let Some(terminal) = term_for_leave.upgrade() {
+            terminal.set_cursor_from_name(None);
+        }
     });
     terminal.add_controller(motion);
 }
@@ -1878,8 +1888,11 @@ fn setup_keybindings(terminal: &vte::Terminal, local_selection: Rc<RefCell<Local
     }
 
     let key_ctrl = gtk::EventControllerKey::new();
-    let term = terminal.clone();
+    let term = terminal.downgrade();
     key_ctrl.connect_key_pressed(move |_ctrl, key, code, mods| {
+        let Some(term) = term.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
         for binding in &bindings {
             if !binding.matches(key, mods, code) {
                 continue;
@@ -1934,9 +1947,13 @@ fn install_local_selection_overlay_draw(
         .unwrap_or_else(|_| gdk::RGBA::parse("#e0a43a").expect("fallback selection color valid"));
     highlight.set_alpha((highlight.alpha() as f64 * LOCAL_SELECTION_OVERLAY_ALPHA) as f32);
 
-    let terminal_for_draw = terminal.clone();
+    // The terminal's selection handler owns this overlay, so keep it weak here.
+    let terminal_for_draw = terminal.downgrade();
     selection_overlay.set_draw_func(move |_, cr, _, _| {
         let Some(range) = local_selection.borrow().range else {
+            return;
+        };
+        let Some(terminal_for_draw) = terminal_for_draw.upgrade() else {
             return;
         };
 
@@ -2780,13 +2797,17 @@ fn install_pane_context_menu(
     tab_id: u32,
     pane_id: u32,
 ) {
+    // The terminal owns this group, so its actions hold the terminal weakly.
     let group = gio::SimpleActionGroup::new();
 
     let copy_action = gio::SimpleAction::new("copy", None);
     {
-        let terminal = terminal.clone();
+        let terminal = terminal.downgrade();
         let state = state.clone();
         copy_action.connect_activate(move |_, _| {
+            let Some(terminal) = terminal.upgrade() else {
+                return;
+            };
             // Focus first so the recorded source label reflects this pane.
             focus_menu_target_pane(&state, tab_id, pane_id, &terminal);
             self::broadcast::copy_vte_selection_and_record(&terminal);
@@ -2796,9 +2817,12 @@ fn install_pane_context_menu(
 
     let copy_recent_output_action = gio::SimpleAction::new("copy-recent-output", None);
     {
-        let terminal = terminal.clone();
+        let terminal = terminal.downgrade();
         let state = state.clone();
         copy_recent_output_action.connect_activate(move |_, _| {
+            let Some(terminal) = terminal.upgrade() else {
+                return;
+            };
             focus_menu_target_pane(&state, tab_id, pane_id, &terminal);
             if let Err(err) = copy_recent_output_for_pane(&state, tab_id, pane_id) {
                 crate::show_error_toast(&err);
@@ -2809,9 +2833,12 @@ fn install_pane_context_menu(
 
     let copy_last_message_action = gio::SimpleAction::new("copy-last-message", None);
     {
-        let terminal = terminal.clone();
+        let terminal = terminal.downgrade();
         let state = state.clone();
         copy_last_message_action.connect_activate(move |_, _| {
+            let Some(terminal) = terminal.upgrade() else {
+                return;
+            };
             focus_menu_target_pane(&state, tab_id, pane_id, &terminal);
             crate::keybindings::activate(&terminal, crate::keybindings::Action::CopyLastMessage);
         });
@@ -2820,9 +2847,12 @@ fn install_pane_context_menu(
 
     let relay_last_message_action = gio::SimpleAction::new("relay-last-message", None);
     {
-        let terminal = terminal.clone();
+        let terminal = terminal.downgrade();
         let state = state.clone();
         relay_last_message_action.connect_activate(move |_, _| {
+            let Some(terminal) = terminal.upgrade() else {
+                return;
+            };
             focus_menu_target_pane(&state, tab_id, pane_id, &terminal);
             crate::keybindings::activate(&terminal, crate::keybindings::Action::RelayLastMessage);
         });
@@ -2831,9 +2861,12 @@ fn install_pane_context_menu(
 
     let paste_action = gio::SimpleAction::new("paste", None);
     {
-        let terminal = terminal.clone();
+        let terminal = terminal.downgrade();
         let state = state.clone();
         paste_action.connect_activate(move |_, _| {
+            let Some(terminal) = terminal.upgrade() else {
+                return;
+            };
             focus_menu_target_pane(&state, tab_id, pane_id, &terminal);
             paste_clipboard_to_active_scope(&state);
         });
@@ -2842,9 +2875,12 @@ fn install_pane_context_menu(
 
     let toggle_selection_mode_action = gio::SimpleAction::new("toggle-selection-mode", None);
     {
-        let terminal = terminal.clone();
+        let terminal = terminal.downgrade();
         let state = state.clone();
         toggle_selection_mode_action.connect_activate(move |_, _| {
+            let Some(terminal) = terminal.upgrade() else {
+                return;
+            };
             focus_menu_target_pane(&state, tab_id, pane_id, &terminal);
             toggle_terminal_input_mode(&terminal);
         });
@@ -2853,9 +2889,12 @@ fn install_pane_context_menu(
 
     let split_vertical_action = gio::SimpleAction::new("split-vertical", None);
     {
-        let terminal = terminal.clone();
+        let terminal = terminal.downgrade();
         let state = state.clone();
         split_vertical_action.connect_activate(move |_, _| {
+            let Some(terminal) = terminal.upgrade() else {
+                return;
+            };
             focus_menu_target_pane(&state, tab_id, pane_id, &terminal);
             crate::keybindings::activate(&terminal, crate::keybindings::Action::SplitVertical);
         });
@@ -2864,9 +2903,12 @@ fn install_pane_context_menu(
 
     let split_horizontal_action = gio::SimpleAction::new("split-horizontal", None);
     {
-        let terminal = terminal.clone();
+        let terminal = terminal.downgrade();
         let state = state.clone();
         split_horizontal_action.connect_activate(move |_, _| {
+            let Some(terminal) = terminal.upgrade() else {
+                return;
+            };
             focus_menu_target_pane(&state, tab_id, pane_id, &terminal);
             crate::keybindings::activate(&terminal, crate::keybindings::Action::SplitHorizontal);
         });
@@ -2875,9 +2917,12 @@ fn install_pane_context_menu(
 
     let close_action = gio::SimpleAction::new("close", None);
     {
-        let terminal = terminal.clone();
+        let terminal = terminal.downgrade();
         let state = state.clone();
         close_action.connect_activate(move |_, _| {
+            let Some(terminal) = terminal.upgrade() else {
+                return;
+            };
             focus_menu_target_pane(&state, tab_id, pane_id, &terminal);
             crate::keybindings::activate(&terminal, crate::keybindings::Action::ClosePane);
         });
@@ -2886,9 +2931,12 @@ fn install_pane_context_menu(
 
     let zoom_action = gio::SimpleAction::new("zoom", None);
     {
-        let terminal = terminal.clone();
+        let terminal = terminal.downgrade();
         let state = state.clone();
         zoom_action.connect_activate(move |_, _| {
+            let Some(terminal) = terminal.upgrade() else {
+                return;
+            };
             focus_menu_target_pane(&state, tab_id, pane_id, &terminal);
             crate::keybindings::activate(&terminal, crate::keybindings::Action::TogglePaneZoom);
         });
@@ -2897,9 +2945,12 @@ fn install_pane_context_menu(
 
     let search_action = gio::SimpleAction::new("search", None);
     {
-        let terminal = terminal.clone();
+        let terminal = terminal.downgrade();
         let state = state.clone();
         search_action.connect_activate(move |_, _| {
+            let Some(terminal) = terminal.upgrade() else {
+                return;
+            };
             focus_menu_target_pane(&state, tab_id, pane_id, &terminal);
             crate::keybindings::activate(&terminal, crate::keybindings::Action::SearchToggle);
         });
@@ -4092,6 +4143,90 @@ mod tests {
         );
         drop(subscription);
         assert_eq!(crate::mise::task_subscriber_count_for_test(), 0);
+    }
+
+    /// Run the GTK main loop until `check` holds, or give up after five seconds.
+    fn spin_until(check: impl Fn() -> bool) -> bool {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !check() {
+            if Instant::now() > until {
+                return false;
+            }
+            while glib::MainContext::default().pending() {
+                glib::MainContext::default().iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+
+    #[test]
+    #[ignore = "requires an owned GTK display (xvfb-run)"]
+    fn closed_tab_frees_its_terminal_and_ends_its_program() {
+        use gtk::prelude::*;
+        let _glib_guard = crate::glib_main_context_test_guard();
+        adw::init().expect("owned GTK display");
+        let cfg = crate::config::ghostty_config();
+
+        // Control: without Taarof's handlers a dropped terminal is freed.
+        let plain = vte::Terminal::new().downgrade();
+        assert!(plain.upgrade().is_none(), "the control must be freed");
+
+        let (terminal, container) = super::build_terminal(&cfg);
+        let built = terminal.downgrade();
+        drop((terminal, container));
+        let built_freed = spin_until(|| built.upgrade().is_none());
+
+        let runtime = crate::RuntimeHandle::new();
+        let state = runtime.shared_state();
+        let stack = gtk::Stack::new();
+        let tab_list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        content.append(&tab_list);
+        content.append(&stack);
+        let window = adw::ApplicationWindow::builder()
+            .default_width(800)
+            .default_height(400)
+            .content(&content)
+            .build();
+        window.present();
+        let open = |name: &str| {
+            let argv = ["/bin/sh", "-c", "seq 1 5000; exec cat"].map(String::from);
+            let id =
+                super::create_terminal_with_command(&runtime, &stack, name, None, argv.to_vec());
+            crate::sidebar::add_tab_row(&tab_list, &state, &stack, id, name, true);
+            super::wire_tab_terminals(&state, &stack, &tab_list, &window, id);
+            id
+        };
+        open("stays");
+        let tab_id = open("closes");
+        let (closed, child) = {
+            let st = state.borrow();
+            let leaf = st.find_tab(tab_id).unwrap().1.panes.leaf(0).unwrap();
+            let child = leaf.broker.as_ref().unwrap().pane().child_pid();
+            (leaf.terminal.downgrade(), child)
+        };
+        assert!(
+            spin_until(|| closed
+                .upgrade()
+                .and_then(|terminal| terminal.vadjustment())
+                .is_some_and(|rows| rows.upper() > 4000.0)),
+            "the tab must hold scrollback before it closes"
+        );
+        let running = || Path::new(&format!("/proc/{child}")).exists();
+        assert!(running());
+
+        let errors = crate::sidebar::close_tab_by_id(&tab_list, &state, &stack, tab_id);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(state.borrow().find_tab(tab_id).is_none());
+        let closed_freed = spin_until(|| closed.upgrade().is_none());
+        let program_ended = spin_until(|| !running());
+        window.destroy();
+        assert_eq!(
+            (built_freed, closed_freed, program_ended),
+            (true, true, true),
+            "(built terminal freed, closed tab's terminal freed, program ended)"
+        );
     }
 
     fn detached_poll_snapshot(

@@ -18,6 +18,31 @@ fn pump() {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
+/// VTE returns a tab for a raw HT but spaces for a restored one, although the
+/// cells look the same. Expand tabs to 8-column stops, skipping HTML markup.
+fn expand_tabs(line: &str) -> String {
+    let (mut out, mut col, mut markup_end) = (String::new(), 0, None);
+    for ch in line.chars() {
+        if ch == '\t' {
+            let width = 8 - col % 8;
+            out.push_str(&" ".repeat(width));
+            col += width;
+            continue;
+        }
+        out.push(ch);
+        match (markup_end, ch) {
+            (Some(end), _) if ch == end => {
+                markup_end = None;
+                col += usize::from(end == ';');
+            }
+            (Some(_), _) => {}
+            (None, '<') => markup_end = Some('>'),
+            (None, '&') => markup_end = Some(';'),
+            (None, _) => col += 1,
+        }
+    }
+    out
+}
 fn capture(
     bytes: &[u8],
     cols: usize,
@@ -114,9 +139,8 @@ fn capture(
                 cols as i64,
             )
             .0
+            .map(|line| expand_tabs(line.trim_end()))
             .unwrap_or_default()
-            .trim_end()
-            .to_string()
         })
         .collect();
     let html: Vec<_> = (0..rows)
@@ -129,8 +153,8 @@ fn capture(
                 cols as i64,
             )
             .0
+            .map(|line| expand_tabs(&line))
             .unwrap_or_default()
-            .to_string()
         })
         .collect();
     assert!(
@@ -185,6 +209,10 @@ fn main() {
         (
             "tab_at_deferred_wrap".into(),
             format!("{}\tnext", "x".repeat(40)).into_bytes(),
+        ),
+        (
+            "left_at_deferred_wrap".into(),
+            format!("{0}\x08!\r\n{0}\x1b[D!", "x".repeat(40)).into_bytes(),
         ),
         ("reverse_spaces".into(), b"A\x1b[7m   \x1b[0mB".to_vec()),
         (

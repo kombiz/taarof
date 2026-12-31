@@ -21,9 +21,8 @@ The release scope is in `V1.md`.
 | #21 | #23, #26, #30, #31, #32 | It is the roadmap. It closes when its child issues close. |
 | Release 0.2.0 | #114, #35 | #114 protects the runner that publishes releases. The rest are the known fixes chosen for this release. |
 
-Not blocked: #10, #23, #30, #32, #44, #96, #119 and #122.
+Not blocked: #10, #23, #30, #32, #96 and #122.
 
 Suggested order, not a hard block:
 
 - Update #114 first. #121 changed `ci.yml` on 2026-12-24, and #122 edits it too.
-- Rebase #44 before review. Its last CI run is from September, and one review comment is open.

@@ -20,8 +20,8 @@ This repository is public. Keep private hostnames, people, clients and machine p
 - Branch from `origin/kmux` and target PRs to `kmux`, the default and development branch.
 - `main` is the production channel. Promote `kmux` to `main` only with explicit owner approval.
 - `mise run install` builds `origin/main`, and `mise run install kmux` builds `origin/kmux`. Neither one
-  installs your checkout. Use `mise run dev` or `mise run install:checkout <prefix>` for that. The source
-  rollback steps in `RUNBOOK.md` are out of date for the same reason.
+  installs your checkout. Use `mise run dev` or `mise run install:checkout <prefix>` for that.
+  `--revision <tag or commit>` installs an older revision of the channel. See "Rollback" in `RUNBOOK.md`.
 - An install does not restart the app. Check the running version with `taarof --version` or
   `taarof-kmux --version`, not a binary on disk.
 - Any pushed `v*` tag publishes a real release, whatever branch it points at. Tags need owner approval.
