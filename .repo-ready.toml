@@ -1,17 +1,2 @@
 [production]
-# Reports the installed kmux channel. A running app may still use an older build.
-ref_cmd = '''
-python3 -I -c '
-import json, re
-from pathlib import Path
-
-manifest = Path.home() / ".local/lib/taarof/kmux/share/taarof/install-manifest.json"
-try:
-    revision = json.loads(manifest.read_bytes())["source_revision"]
-except (OSError, ValueError, KeyError, TypeError):
-    raise SystemExit(1)
-if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision):
-    raise SystemExit(1)
-print(revision)
-'
-'''
+ref_cmd = '''python3 -I -c 'import json,os,re,sys; rev=json.load(open(os.path.expanduser("~/.local/lib/taarof/kmux/share/taarof/install-manifest.json")))["source_revision"]; re.fullmatch("[0-9a-f]{40}",rev) or sys.exit(1); print(rev)' 2>/dev/null'''
