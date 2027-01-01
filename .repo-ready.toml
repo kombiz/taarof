@@ -1,0 +1,2 @@
+[production]
+ref_cmd = '''python3 -I -c 'import json,os,re,sys; rev=json.load(open(os.path.expanduser("~/.local/lib/taarof/kmux/share/taarof/install-manifest.json")))["source_revision"]; re.fullmatch("[0-9a-f]{40}",rev) or sys.exit(1); print(rev)' 2>/dev/null'''
